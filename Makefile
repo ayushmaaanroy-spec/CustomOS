@@ -1,8 +1,19 @@
 #  x86-os build
 #
+#  Produces a raw disk image: a 512-byte boot sector followed by a flat kernel
+#  binary. Nothing here links against a C library or a host runtime.
+#
+#  Targets:
+#    make            build build/os-image.bin
+#    make clean
+
 # The bootloader reads exactly this many sectors. Kept in one place so the
 # loader and the build-time size check cannot drift apart.
 KERNEL_SECTORS := 64
+
+# Padded image size. Any value comfortably larger than the kernel works; the
+# BIOS only ever reads the sectors the loader asks for.
+IMAGE_SECTORS  := 2880          # 1.44 MiB
 
 BUILD := build
 
@@ -54,9 +65,22 @@ ASM_OBJECTS := $(patsubst kernel/%.asm,$(BUILD)/%.o,$(ASM_SOURCES))
 
 OBJECTS := $(ASM_OBJECTS) $(C_OBJECTS)
 
+IMAGE := $(BUILD)/os-image.bin
+
 .PHONY: all clean
 
-all: $(BUILD)/kernel.bin
+all: $(IMAGE)
+
+# Stage 1: assembled straight to a flat binary. No linker involved, the BIOS
+# loads raw bytes and jumps to offset 0, so there is nothing to relocate.
+$(BUILD)/boot.bin: boot/boot.asm | $(BUILD)
+	$(ASM) -f bin -DKERNEL_SECTORS=$(KERNEL_SECTORS) -o $@ $<
+	@size=$$(wc -c < $@); \
+	 if [ "$$size" -ne 512 ]; then \
+	   echo "error: boot sector is $$size bytes, must be exactly 512"; \
+	   exit 1; \
+	 fi
+	@echo "  boot sector : 512 bytes"
 
 # Kernel: compiled to ELF objects, linked with the custom script, then stripped
 # down to a flat binary. The ELF is kept because it carries the symbols and
@@ -80,6 +104,13 @@ $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	   exit 1; \
 	 fi; \
 	 echo "  kernel      : $$size / $$max bytes"
+
+# Disk image: boot sector, then the kernel starting at LBA 1, zero-padded so
+# the BIOS never reads past the end of the file.
+$(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
+	cat $(BUILD)/boot.bin $(BUILD)/kernel.bin > $@
+	truncate -s $$(( 512 * $(IMAGE_SECTORS) )) $@
+	@echo "  image       : $@"
 
 $(BUILD):
 	mkdir -p $(BUILD)
