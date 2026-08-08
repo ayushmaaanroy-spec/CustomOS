@@ -5,6 +5,8 @@
 #
 #  Targets:
 #    make            build build/os-image.bin
+#    make run        boot it in QEMU with a VGA window, serial on stdout
+#    make run-serial boot it headless, serial only (good for piping/grepping)
 #    make clean
 
 # The bootloader reads exactly this many sectors. Kept in one place so the
@@ -67,7 +69,10 @@ OBJECTS := $(ASM_OBJECTS) $(C_OBJECTS)
 
 IMAGE := $(BUILD)/os-image.bin
 
-.PHONY: all clean
+QEMUFLAGS := -drive file=$(IMAGE),format=raw,if=ide,index=0,media=disk \
+             -m 32 -no-reboot
+
+.PHONY: all run run-serial clean
 
 all: $(IMAGE)
 
@@ -114,6 +119,17 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# Running and debugging
+
+# VGA window plus serial mirrored to the terminal.
+run: $(IMAGE)
+	$(QEMU) $(QEMUFLAGS) -serial stdio
+
+# Headless. This is the one worth using day to day: the kernel's entire output
+# is ordinary text on stdout, so it can be piped, diffed, or saved.
+run-serial: $(IMAGE)
+	$(QEMU) $(QEMUFLAGS) -serial stdio -display none
 
 clean:
 	rm -rf $(BUILD)
