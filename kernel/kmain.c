@@ -7,9 +7,142 @@
 #include "console.h"
 #include "serial.h"
 
+/* Section bounds emitted by linker.ld. Only their addresses are meaningful,
+ * the objects themselves have no contents, which is why they are declared as
+ * arrays and always used with & or as a decayed pointer. */
+extern uint8_t __kernel_start[];
+extern uint8_t __text_start[],   __text_end[];
+extern uint8_t __rodata_start[], __rodata_end[];
+extern uint8_t __data_start[],   __data_end[];
+extern uint8_t __bss_start[],    __bss_end[];
+extern uint8_t __kernel_end[];
+
 /* Called from kernel/entry.asm. Declared here so the definition is checked
  * against a prototype, and so the diagnostics below can take its address. */
 void kmain(void);
+
+#define CR0_PE  (1u << 0)   /* protection enable  */
+#define CR0_WP  (1u << 16)  /* write protect      */
+#define CR0_PG  (1u << 31)  /* paging enable      */
+
+static void print_banner(void)
+{
+    kputs("\n");
+    kputs("================================================================\n");
+    kputs("  x86-os : 32-bit protected mode kernel\n");
+    kputs("  freestanding binary, no libc, no runtime, no host OS\n");
+    kputs("================================================================\n\n");
+}
+
+static void report_cpu_state(void)
+{
+    uint32_t cr0 = read_cr0();
+
+    kprintf("[cpu ] cr0    = 0x%08x  PE=%u WP=%u PG=%u\n",
+            cr0,
+            (cr0 & CR0_PE) ? 1u : 0u,
+            (cr0 & CR0_WP) ? 1u : 0u,
+            (cr0 & CR0_PG) ? 1u : 0u);
+
+    kprintf("[cpu ] eflags = 0x%08x  IF=%u\n",
+            read_eflags(),
+            (read_eflags() & (1u << 9)) ? 1u : 0u);
+
+    /* The low two bits of a selector are the requested privilege level and
+     * bit 2 selects GDT vs LDT, so 0x08 is "GDT entry 1, ring 0". */
+    kprintf("[cpu ] cs     = 0x%04x  (gdt[%u], ring %u)\n",
+            (unsigned)read_cs(), (unsigned)read_cs() >> 3, (unsigned)read_cs() & 3);
+    kprintf("[cpu ] ds     = 0x%04x  ss = 0x%04x\n",
+            (unsigned)read_ds(), (unsigned)read_ss());
+
+    if (!(cr0 & CR0_PE)) {
+        /* Unreachable: 32-bit code cannot execute with PE clear. Printing it
+         * anyway means a broken assumption shows up as output, not a hang. */
+        kputs("[cpu ] !! PE is clear, protected mode was never entered\n");
+    }
+}
+
+static void dump_gdt(void)
+{
+    struct dtr gdtr;
+    read_gdtr(&gdtr);
+
+    /* The limit is size - 1, so entry count is (limit + 1) / 8. */
+    unsigned count = (unsigned)(gdtr.limit + 1) / sizeof(struct gdt_entry);
+
+    kprintf("[gdt ] gdtr   = base 0x%08x  limit 0x%04x  (%u descriptors)\n",
+            gdtr.base, (unsigned)gdtr.limit, count);
+
+    const struct gdt_entry *table = (const struct gdt_entry *)(uintptr_t)gdtr.base;
+
+    for (unsigned i = 0; i < count; i++) {
+        const struct gdt_entry *e = &table[i];
+
+        if (e->access == 0 && e->granularity == 0) {
+            kprintf("[gdt ]   [%u] 0x%04x  null descriptor\n", i, i * 8);
+            continue;
+        }
+
+        bool executable = (e->access & 0x08) != 0;
+
+        kprintf("[gdt ]   [%u] 0x%04x  base 0x%08x  limit 0x%08x  %s  dpl %u\n",
+                i,
+                i * 8,
+                gdt_entry_base(e),
+                gdt_entry_limit(e),
+                executable ? "code" : "data",
+                (unsigned)((e->access >> 5) & 3));
+    }
+}
+
+static void report_memory_layout(void)
+{
+    kprintf("[mem ] .text   %p .. %p  (%u bytes)\n",
+            (void *)__text_start, (void *)__text_end,
+            (uint32_t)(__text_end - __text_start));
+    kprintf("[mem ] .rodata %p .. %p  (%u bytes)\n",
+            (void *)__rodata_start, (void *)__rodata_end,
+            (uint32_t)(__rodata_end - __rodata_start));
+    kprintf("[mem ] .data   %p .. %p  (%u bytes)\n",
+            (void *)__data_start, (void *)__data_end,
+            (uint32_t)(__data_end - __data_start));
+    kprintf("[mem ] .bss    %p .. %p  (%u bytes)\n",
+            (void *)__bss_start, (void *)__bss_end,
+            (uint32_t)(__bss_end - __bss_start));
+    kprintf("[mem ] image   %p .. %p  (%u bytes resident)\n",
+            (void *)__kernel_start, (void *)__kernel_end,
+            (uint32_t)(__kernel_end - __kernel_start));
+}
+
+/* Confirm entry.asm actually cleared .bss. A zero-initialised global is a
+ * language guarantee everywhere else; here it is a claim made by fourteen
+ * lines of assembly, and it is worth checking. */
+static uint8_t bss_probe[64];
+
+static void verify_bss_cleared(void)
+{
+    for (size_t i = 0; i < sizeof(bss_probe); i++) {
+        if (bss_probe[i] != 0) {
+            kprintf("[bss ] FAIL: byte %u of the probe is 0x%02x, not zero\n",
+                    (uint32_t)i, (unsigned)bss_probe[i]);
+            return;
+        }
+    }
+    kputs("[bss ] zeroed by the entry stub: OK\n");
+}
+
+/* A small self-test of the formatter, so a bug in kprintf shows up here rather
+ * than corrupting some later diagnostic that is being trusted. */
+static void exercise_printf(void)
+{
+    kputs("\n[test] kprintf conversions\n");
+    kprintf("       %%d   signed    : %d %d %d\n", 0, -42, 2147483647);
+    kprintf("       %%u   unsigned  : %u\n", 4294967295u);
+    kprintf("       %%x   hex       : %x  %08x  %X\n", 0xdead, 0xbeef, 0xcafe);
+    kprintf("       %%s   string    : [%s] [%10s] [%-10s]\n", "abc", "right", "left");
+    kprintf("       %%c   char      : %c%c%c\n", 'o', 'k', '!');
+    kprintf("       %%p   pointer   : %p\n", (void *)kmain);
+}
 
 void kmain(void)
 {
@@ -19,7 +152,35 @@ void kmain(void)
 
     console_init(uart_status == 0);
 
-    kputs("  x86-os : 32-bit protected mode kernel\n");
+    print_banner();
+
+    kprintf("[boot] stage-1 handed control to the kernel at %p\n",
+            (void *)__kernel_start);
+    kprintf("[uart] COM1 @ 0x%03x  38400 8N1  presence probe: %s\n",
+            (unsigned)COM1_BASE, uart_status == 0 ? "PASS" : "FAIL (no UART present)");
+
+    /* State the port was in when the kernel first looked at it. Bit 0 tells us
+     * whether the firmware left a received byte sitting in the register,
+     * which is the difference between "the kernel dropped your input" and
+     * "it never got that far". */
+    uint8_t lsr = serial_inherited_lsr();
+    kprintf("[uart] inherited lsr = 0x%02x  (rx-pending=%u overrun=%u)\n",
+            (unsigned)lsr,
+            (unsigned)(lsr & 0x01),
+            (unsigned)((lsr >> 1) & 1));
+    kputs("\n");
+
+    report_cpu_state();
+    kputs("\n");
+
+    dump_gdt();
+    kputs("\n");
+
+    report_memory_layout();
+    verify_bss_cleared();
+    kputs("\n");
+
+    exercise_printf();
 
     halt_forever();
 }

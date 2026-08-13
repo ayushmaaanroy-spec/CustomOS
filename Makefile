@@ -7,6 +7,8 @@
 #    make            build build/os-image.bin
 #    make run        boot it in QEMU with a VGA window, serial on stdout
 #    make run-serial boot it headless, serial only (good for piping/grepping)
+#    make debug      boot it stopped, waiting for gdb on :1234
+#    make gdb        attach gdb with kernel symbols loaded
 #    make clean
 
 # The bootloader reads exactly this many sectors. Kept in one place so the
@@ -19,6 +21,19 @@ IMAGE_SECTORS  := 2880          # 1.44 MiB
 
 BUILD := build
 
+# Toolchain. An i686-elf cross compiler is the correct tool, it cannot be
+# tricked into emitting host-specific code or linking host libraries. If one is
+# not installed, fall back to the system GCC in 32-bit mode, which works fine
+# provided every hosted assumption is switched off explicitly (below).
+ifneq ($(shell command -v i686-elf-gcc 2>/dev/null),)
+  CC        := i686-elf-gcc
+  LD        := i686-elf-ld
+  OBJCOPY   := i686-elf-objcopy
+  OBJDUMP   := i686-elf-objdump
+  ARCHFLAGS :=
+  LDARCH    :=
+  TOOLCHAIN := i686-elf cross toolchain
+else
   CC        := gcc
   LD        := ld
   OBJCOPY   := objcopy
@@ -26,6 +41,7 @@ BUILD := build
   ARCHFLAGS := -m32
   LDARCH    := -m elf_i386
   TOOLCHAIN := host gcc -m32 (install gcc-multilib if this fails)
+endif
 
 ASM   := nasm
 QEMU  := qemu-system-i386
@@ -72,9 +88,14 @@ IMAGE := $(BUILD)/os-image.bin
 QEMUFLAGS := -drive file=$(IMAGE),format=raw,if=ide,index=0,media=disk \
              -m 32 -no-reboot
 
-.PHONY: all run run-serial clean
+.PHONY: all run run-serial debug gdb clean info disasm-boot disasm-kernel
 
 all: $(IMAGE)
+
+info:
+	@echo "toolchain : $(TOOLCHAIN)"
+	@echo "cc        : $(CC)"
+	@echo "sources   : $(C_SOURCES)"
 
 # Stage 1: assembled straight to a flat binary. No linker involved, the BIOS
 # loads raw bytes and jumps to offset 0, so there is nothing to relocate.
@@ -130,6 +151,27 @@ run: $(IMAGE)
 # is ordinary text on stdout, so it can be piped, diffed, or saved.
 run-serial: $(IMAGE)
 	$(QEMU) $(QEMUFLAGS) -serial stdio -display none
+
+# Start halted with a gdb stub on :1234. Run `make gdb` in another terminal.
+debug: $(IMAGE)
+	$(QEMU) $(QEMUFLAGS) -serial stdio -display none -s -S
+
+gdb:
+	gdb -q \
+	    -ex 'set architecture i386' \
+	    -ex 'target remote localhost:1234' \
+	    -ex 'symbol-file $(BUILD)/kernel.elf' \
+	    -ex 'break kmain' \
+	    -ex 'echo \n--- stopped before the bootloader runs.\n' \
+	    -ex 'echo --- `continue` to reach kmain, or `b *0x7c00` to catch stage 1.\n\n'
+
+# Disassemble the boot sector as 16-bit code, useful when it faults before
+# any output exists.
+disasm-boot: $(BUILD)/boot.bin
+	ndisasm -b 16 -o 0x7c00 $<
+
+disasm-kernel: $(BUILD)/kernel.elf
+	$(OBJDUMP) -d -M intel $<
 
 clean:
 	rm -rf $(BUILD)
