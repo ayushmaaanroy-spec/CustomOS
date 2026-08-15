@@ -1,0 +1,16 @@
+#ifndef KERNEL_PIC_H
+#define KERNEL_PIC_H
+
+#include "types.h"
+
+#define PIC_VECTOR_BASE 0x20    /* IRQ 0 lands on vector 32 */
+
+/* Reprogram the two 8259s so their IRQs arrive on vectors offset1..offset1+7
+ * and offset2..offset2+7. All IRQs are left masked. */
+void pic_remap(uint8_t offset1, uint8_t offset2);
+
+void pic_unmask(uint8_t irq);
+void pic_mask(uint8_t irq);
+void pic_eoi(uint8_t irq);
+
+#endif /* KERNEL_PIC_H */
