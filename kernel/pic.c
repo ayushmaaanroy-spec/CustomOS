@@ -61,6 +61,11 @@ void pic_mask(uint8_t irq)
     outb(port, (uint8_t)(inb(port) | (1u << bit)));
 }
 
+uint16_t pic_get_mask(void)
+{
+    return (uint16_t)(inb(PIC1_DATA) | ((uint16_t)inb(PIC2_DATA) << 8));
+}
+
 void pic_eoi(uint8_t irq)
 {
     /* The slave's acknowledgement has to go to both chips: the master is still

@@ -78,7 +78,7 @@ C_OBJECTS   := $(patsubst kernel/%.c,$(BUILD)/%.o,$(C_SOURCES))
 
 # entry.o must come first: the bootloader jumps to the image's first byte, and
 # linker.ld relies on .text.entry being the first input section.
-ASM_SOURCES := kernel/entry.asm
+ASM_SOURCES := kernel/entry.asm kernel/isr_stubs.asm
 ASM_OBJECTS := $(patsubst kernel/%.asm,$(BUILD)/%.o,$(ASM_SOURCES))
 
 OBJECTS := $(ASM_OBJECTS) $(C_OBJECTS)

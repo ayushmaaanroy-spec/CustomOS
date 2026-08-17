@@ -6,6 +6,9 @@
 #include "cpu.h"
 #include "console.h"
 #include "serial.h"
+#include "idt.h"
+#include "isr.h"
+#include "pic.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -144,6 +147,29 @@ static void exercise_printf(void)
     kprintf("       %%p   pointer   : %p\n", (void *)kmain);
 }
 
+static void setup_interrupts(void)
+{
+    idt_init();
+
+    struct dtr idtr;
+    read_idtr(&idtr);
+    kprintf("[idt ] idtr   = base 0x%08x  limit 0x%04x  (%u vectors)\n",
+            idtr.base, (unsigned)idtr.limit,
+            (unsigned)((idtr.limit + 1) / 8));
+
+    /* Out of reset the master 8259 delivers IRQs on vectors 8-15, which are
+     * CPU exception vectors, a timer tick would be indistinguishable from a
+     * double fault. Move them somewhere unclaimed before enabling anything. */
+    pic_remap(PIC_VECTOR_BASE, PIC_VECTOR_BASE + 8);
+    kprintf("[pic ] 8259 remapped: irq 0-15 -> vectors %u-%u\n",
+            (unsigned)PIC_VECTOR_BASE, (unsigned)PIC_VECTOR_BASE + 15);
+
+    /* Prove the table actually dispatches, using the one vector that is not an
+     * error: int3 returns to the instruction after it. If the IDT were wrong
+     * this would triple fault instead, and the reboot would say nothing. */
+    __asm__ volatile ("int3");
+}
+
 void kmain(void)
 {
     /* Bring the UART up early; where it exists it is the primary channel,
@@ -168,6 +194,9 @@ void kmain(void)
             (unsigned)lsr,
             (unsigned)(lsr & 0x01),
             (unsigned)((lsr >> 1) & 1));
+    kputs("\n");
+
+    setup_interrupts();
     kputs("\n");
 
     report_cpu_state();
