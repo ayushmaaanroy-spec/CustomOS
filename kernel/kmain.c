@@ -9,6 +9,7 @@
 #include "idt.h"
 #include "isr.h"
 #include "pic.h"
+#include "pit.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -164,10 +165,23 @@ static void setup_interrupts(void)
     kprintf("[pic ] 8259 remapped: irq 0-15 -> vectors %u-%u\n",
             (unsigned)PIC_VECTOR_BASE, (unsigned)PIC_VECTOR_BASE + 15);
 
+    serial_enable_interrupts();     /* irq 4, receive only; transmit stays polled */
+    pit_init(100);                  /* irq 0 */
+
+    kprintf("[pic ] irq mask = 0x%04x  (bit clear = enabled: 0 timer, 4 com1)\n",
+            (unsigned)pic_get_mask());
+    kprintf("[pit ] channel 0 at %u Hz  (%u ms per tick)\n",
+            pit_hz(), pit_ms_per_tick());
+
+    sti();
+    kprintf("[cpu ] interrupts enabled, eflags IF=%u\n",
+            (unsigned)((read_eflags() >> 9) & 1));
+
     /* Prove the table actually dispatches, using the one vector that is not an
      * error: int3 returns to the instruction after it. If the IDT were wrong
      * this would triple fault instead, and the reboot would say nothing. */
     __asm__ volatile ("int3");
+
 }
 
 void kmain(void)

@@ -4,6 +4,8 @@
  */
 
 #include "serial.h"
+#include "isr.h"
+#include "pic.h"
 #include "io.h"
 
 /* Register offsets from the port base. Several are context-dependent: the
@@ -56,6 +58,27 @@ static uint8_t inherited_lsr;
  * 0xFF, and *every* status bit therefore looks permanently set, including
  * "a byte is waiting", which turns a drain loop into an infinite one. */
 static bool uart_ok;
+
+/* Received bytes, filled either by the IRQ4 handler or, before interrupts are
+ * running, by the rescue in serial_init(). Single producer, single consumer,
+ * each touching a different index, the one shape of ring that is safe without
+ * a lock, which matters when the producer is an interrupt handler. */
+#define RX_BUFFER_SIZE 128
+
+static volatile char     rx_ring[RX_BUFFER_SIZE];
+static volatile uint32_t rx_head;
+static volatile uint32_t rx_tail;
+
+static void rx_push(char c)
+{
+    uint32_t next = (rx_head + 1) % RX_BUFFER_SIZE;
+
+    if (next == rx_tail)
+        return;             /* full: drop, rather than overwrite unread input */
+
+    rx_ring[rx_head] = c;
+    rx_head = next;
+}
 
 static inline uint8_t reg_read(uint8_t offset)
 {
@@ -114,6 +137,15 @@ int serial_init(void)
      * and that reset unavoidably races with bytes arriving during init.
      */
 
+    /* Collect anything already waiting. Skipped if the line shows a framing,
+     * parity, overrun or break error: the divisor changed two instructions
+     * ago, so a byte clocked in under the firmware's settings may be noise. */
+    if (!(inherited_lsr & LSR_RX_ERROR)) {
+        int guard = RX_BUFFER_SIZE;
+        while ((reg_read(REG_LSR) & LSR_DATA_READY) && guard-- > 0)
+            rx_push((char)reg_read(REG_DATA));
+    }
+
     reg_write(REG_MCR, MCR_DTR | MCR_RTS | MCR_OUT2);   /* live */
 
     return 0;
@@ -146,6 +178,42 @@ void serial_write(const char *s)
 {
     while (*s)
         serial_putc(*s++);
+}
+
+static void serial_irq(struct registers *regs)
+{
+    (void)regs;
+
+    /* Drain the whole FIFO, not just one byte. The 16550 holds up to 16 and
+     * asserts a single interrupt for the batch; leaving bytes behind would
+     * stall until the next arrival nudged it. Bounded all the same, a stuck
+     * or absent device must not be able to trap us in here forever. */
+    int guard = RX_BUFFER_SIZE;
+    while ((reg_read(REG_LSR) & LSR_DATA_READY) && guard-- > 0)
+        rx_push((char)reg_read(REG_DATA));
+}
+
+void serial_enable_interrupts(void)
+{
+    /* No UART means no interrupt to enable, and no status bit worth reading. */
+    if (!uart_ok)
+        return;
+
+    /* Must be called with IF still clear. Nothing here is protected against
+     * the handler running concurrently, it does not have to be, because the
+     * handler cannot run yet. */
+
+    /* Anything that arrived while receive was still unattended is collected
+     * now. Enabling IER with bytes already waiting would work too (the
+     * condition is level-triggered), but draining first keeps ordering
+     * obvious. */
+    int guard = RX_BUFFER_SIZE;
+    while ((reg_read(REG_LSR) & LSR_DATA_READY) && guard-- > 0)
+        rx_push((char)reg_read(REG_DATA));
+
+    irq_install_handler(4, serial_irq);
+    reg_write(REG_IER, IER_RX_AVAILABLE);
+    pic_unmask(4);
 }
 
 bool serial_present(void)

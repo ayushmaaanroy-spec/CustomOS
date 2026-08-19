@@ -97,6 +97,14 @@ void isr_dispatch(struct registers *r)
 
     uint8_t irq = (uint8_t)(r->vector - PIC_VECTOR_BASE);
 
+    /* A spurious interrupt was never really asserted, so acknowledging it would
+     * clear a bit that was never set and desynchronise the controller. */
+    if (pic_is_spurious(irq)) {
+        if (irq == 15)
+            pic_eoi(2);     /* the master still needs releasing for the slave */
+        return;
+    }
+
     if (irq < 16 && irq_handlers[irq])
         irq_handlers[irq](r);
 

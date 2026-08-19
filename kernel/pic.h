@@ -13,6 +13,10 @@ void pic_unmask(uint8_t irq);
 void pic_mask(uint8_t irq);
 void pic_eoi(uint8_t irq);
 
+/* True if the controller is not actually asserting this IRQ, i.e. it is a
+ * spurious interrupt that must not be acknowledged. */
+bool pic_is_spurious(uint8_t irq);
+
 uint16_t pic_get_mask(void);
 
 #endif /* KERNEL_PIC_H */

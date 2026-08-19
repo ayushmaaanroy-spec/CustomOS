@@ -17,6 +17,11 @@ void serial_write(const char *s);
  * kernel wrote to the port. Bit 0 set means a byte was already waiting. */
 uint8_t serial_inherited_lsr(void);
 
+/* Move receive onto IRQ4. Call with interrupts still disabled, after the IDT
+ * and the PIC are up. Transmit stays polled, output during a panic must not
+ * depend on interrupt delivery still working. */
+void serial_enable_interrupts(void);
+
 /* True if a UART was actually found at COM1. Most modern laptops have none. */
 bool serial_present(void);
 

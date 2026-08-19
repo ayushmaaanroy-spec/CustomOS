@@ -75,3 +75,25 @@ void pic_eoi(uint8_t irq)
 
     outb(PIC1_CMD, OCW2_EOI);
 }
+
+static uint16_t pic_read_isr(void)
+{
+    outb(PIC1_CMD, OCW3_READ_ISR);
+    outb(PIC2_CMD, OCW3_READ_ISR);
+    return (uint16_t)(inb(PIC1_CMD) | ((uint16_t)inb(PIC2_CMD) << 8));
+}
+
+bool pic_is_spurious(uint8_t irq)
+{
+    /*
+     * Electrical noise on an IRQ line that goes away before the CPU gets
+     * round to acknowledging it still produces an interrupt, the 8259 has
+     * already committed, so it reports the lowest-priority line on that
+     * chip (7 or 15). The in-service register tells the two cases apart: a
+     * real interrupt sets the corresponding bit, a spurious one does not.
+     */
+    if (irq != 7 && irq != 15)
+        return false;
+
+    return (pic_read_isr() & (1u << irq)) == 0;
+}
