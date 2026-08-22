@@ -220,3 +220,18 @@ bool serial_present(void)
 {
     return uart_ok;
 }
+
+bool serial_rx_ready(void)
+{
+    return rx_head != rx_tail;
+}
+
+char serial_getc(void)
+{
+    if (rx_head == rx_tail)
+        return 0;
+
+    char c = rx_ring[rx_tail];
+    rx_tail = (rx_tail + 1) % RX_BUFFER_SIZE;
+    return c;
+}

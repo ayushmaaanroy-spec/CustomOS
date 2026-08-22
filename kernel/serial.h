@@ -25,4 +25,10 @@ void serial_enable_interrupts(void);
 /* True if a UART was actually found at COM1. Most modern laptops have none. */
 bool serial_present(void);
 
+bool serial_rx_ready(void);
+
+/* Next buffered byte, or 0 if none. Does not block: the buffer is filled from
+ * interrupt context, so spinning here with interrupts off would deadlock. */
+char serial_getc(void);
+
 #endif /* KERNEL_SERIAL_H */

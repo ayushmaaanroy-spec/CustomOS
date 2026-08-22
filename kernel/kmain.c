@@ -9,6 +9,7 @@
 #include "idt.h"
 #include "isr.h"
 #include "pic.h"
+#include "keyboard.h"
 #include "pit.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
@@ -165,10 +166,11 @@ static void setup_interrupts(void)
     kprintf("[pic ] 8259 remapped: irq 0-15 -> vectors %u-%u\n",
             (unsigned)PIC_VECTOR_BASE, (unsigned)PIC_VECTOR_BASE + 15);
 
+    keyboard_init();                /* irq 1 */
     serial_enable_interrupts();     /* irq 4, receive only; transmit stays polled */
     pit_init(100);                  /* irq 0 */
 
-    kprintf("[pic ] irq mask = 0x%04x  (bit clear = enabled: 0 timer, 4 com1)\n",
+    kprintf("[pic ] irq mask = 0x%04x  (bit clear = enabled: 0 timer, 1 kbd, 4 com1)\n",
             (unsigned)pic_get_mask());
     kprintf("[pit ] channel 0 at %u Hz  (%u ms per tick)\n",
             pit_hz(), pit_ms_per_tick());
@@ -182,6 +184,17 @@ static void setup_interrupts(void)
      * this would triple fault instead, and the reboot would say nothing. */
     __asm__ volatile ("int3");
 
+    /* Check the timer is not just firing, but firing at the rate it was told
+     * to. A wrong divisor still produces ticks, just the wrong number of
+     * them, which is invisible until something depends on the rate. */
+    uint32_t expected = 250 / pit_ms_per_tick();
+    uint32_t before = pit_ticks();
+    pit_sleep_ms(250);
+    uint32_t elapsed = pit_ticks() - before;
+
+    kprintf("[pit ] slept 250 ms -> %u ticks (expected %u): %s\n",
+            elapsed, expected,
+            (elapsed >= expected && elapsed <= expected + 2) ? "OK" : "OFF RATE");
 }
 
 void kmain(void)
