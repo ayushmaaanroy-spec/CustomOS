@@ -4,11 +4,12 @@
 #include "types.h"
 #include <stdarg.h>
 
-/* Character sink. */
+/* Character sink. Both the UART and the VGA text buffer expose one. */
 typedef void (*putc_fn)(char);
 
-/* Enable output only when the UART is available. */
-void console_init(bool use_serial);
+/* Choose where console output goes. Either may be disabled; with both off,
+ * kprintf becomes a no-op rather than faulting. */
+void console_init(bool use_vga, bool use_serial);
 
 void kputc(char c);
 void kputs(const char *s);

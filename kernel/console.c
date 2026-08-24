@@ -6,11 +6,14 @@
 
 #include "console.h"
 #include "serial.h"
+#include "vga.h"
 
+static bool sink_vga;
 static bool sink_serial;
 
-void console_init(bool use_serial)
+void console_init(bool use_vga, bool use_serial)
 {
+    sink_vga = use_vga;
     sink_serial = use_serial;
 }
 
@@ -18,6 +21,8 @@ void kputc(char c)
 {
     if (sink_serial)
         serial_putc(c);
+    if (sink_vga)
+        vga_putc(c);
 }
 
 void kputs(const char *s)

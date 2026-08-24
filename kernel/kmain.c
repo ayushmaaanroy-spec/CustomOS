@@ -6,6 +6,7 @@
 #include "cpu.h"
 #include "console.h"
 #include "serial.h"
+#include "vga.h"
 #include "idt.h"
 #include "isr.h"
 #include "pic.h"
@@ -197,13 +198,70 @@ static void setup_interrupts(void)
             (elapsed >= expected && elapsed <= expected + 2) ? "OK" : "OFF RATE");
 }
 
+/* Idle without spinning. Checking then hlt'ing has a race: an interrupt in
+ * between leaves the machine asleep with work already waiting. cli around the
+ * check closes it, and "sti; hlt" closes the other end, since sti doesn't take
+ * effect until after the instruction following it. That one instruction delay
+ * exists for exactly this. */
+static void idle(void)
+{
+    __asm__ volatile ("cli");
+
+    if (keyboard_available() || serial_rx_ready()) {
+        __asm__ volatile ("sti");
+        return;
+    }
+
+    __asm__ volatile ("sti; hlt");
+}
+
+static void console_loop(void)
+{
+    /* Describe the machine actually in front of the user. This used to name
+     * QEMU unconditionally, which read as nonsense on real hardware, where
+     * there is usually no serial port and never a "QEMU window". */
+    kputs("\n[main] input: PS/2 keyboard");
+    if (serial_present())
+        kputs(" or COM1 (serial console)");
+    kputs("\n       enter shows uptime\n");
+    kputs("kernel> ");
+
+    for (;;) {
+        char c;
+
+        /* Both sources are interrupt-driven now, so there is nothing to poll
+         * and the CPU can be left halted between keystrokes. */
+        if (keyboard_available())
+            c = keyboard_getc();
+        else if (serial_rx_ready())
+            c = serial_getc();
+        else {
+            idle();
+            continue;
+        }
+
+        if (c == '\r' || c == '\n') {
+            uint32_t ms = pit_uptime_ms();
+            kprintf("\n[up   ] %u.%03u s\n", ms / 1000, ms % 1000);
+            kputs("kernel> ");
+        } else if (c == 0x7F || c == '\b') {
+            kputs("\b \b");
+        } else {
+            kputc(c);
+        }
+    }
+}
+
 void kmain(void)
 {
+
+    vga_init();
     /* Bring the UART up early; where it exists it is the primary channel,
      * because unlike a screen its output can be captured and grepped. */
     int uart_status = serial_init();
 
-    console_init(uart_status == 0);
+    console_init(true, uart_status == 0);
+
 
     print_banner();
 
@@ -238,5 +296,5 @@ void kmain(void)
 
     exercise_printf();
 
-    halt_forever();
+    console_loop();             /* does not return */
 }
