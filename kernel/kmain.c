@@ -262,6 +262,11 @@ void kmain(void)
 
     console_init(true, uart_status == 0);
 
+    /* With a working UART the whole report is captured on the host and the
+     * 25-line screen does not matter. Without one the screen is all there is,
+     * and 59 lines of boot report would scroll 34 of them away unread, so
+     * hold the display at each page instead. */
+    vga_set_paging(uart_status != 0);
 
     print_banner();
 

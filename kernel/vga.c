@@ -5,6 +5,7 @@
  */
 
 #include "vga.h"
+#include "keyboard.h"
 #include "io.h"
 
 #define VGA_WIDTH   80
@@ -21,6 +22,10 @@
 static uint8_t attribute = 0x07;    /* light grey on black */
 static size_t  cursor_row;
 static size_t  cursor_col;
+
+static bool   paging_enabled;
+static size_t lines_since_pause;
+static bool   in_pause;             /* guards against re-entering the pager */
 
 static inline uint16_t cell(char c, uint8_t attr)
 {
@@ -74,11 +79,42 @@ static void scroll(void)
     cursor_row = VGA_HEIGHT - 1;
 }
 
+void vga_set_paging(bool enable)
+{
+    paging_enabled = enable;
+    lines_since_pause = 0;
+}
+
+/* Hold the screen at the bottom of a page until a key is pressed, then wipe
+ * the prompt so the finished report reads as if it were never there. */
+static void pause_for_key(void)
+{
+    in_pause = true;
+
+    vga_write("-- more --");
+
+    keyboard_wait_any();
+
+    for (size_t col = 0; col < VGA_WIDTH; col++)
+        VGA_MEMORY[cursor_row * VGA_WIDTH + col] = cell(' ', attribute);
+
+    cursor_col = 0;
+    update_hw_cursor();
+
+    lines_since_pause = 0;
+    in_pause = false;
+}
+
 static void newline(void)
 {
     cursor_col = 0;
     if (++cursor_row >= VGA_HEIGHT)
         scroll();
+
+    /* Pause one line short of a full screen, so the prompt itself does not
+     * push the top line off before it has been read. */
+    if (paging_enabled && !in_pause && ++lines_since_pause >= VGA_HEIGHT - 1)
+        pause_for_key();
 }
 
 void vga_putc(char c)

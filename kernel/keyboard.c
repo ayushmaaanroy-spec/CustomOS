@@ -169,3 +169,55 @@ char keyboard_getc(void)
     ring_tail = (ring_tail + 1) % KB_BUFFER_SIZE;
     return c;
 }
+
+uint32_t keyboard_scancode_count(void)
+{
+    return scancodes_seen;
+}
+
+/* How long to wait at a pause before giving up and carrying on. A machine
+ * whose keyboard never reports, no legacy USB emulation, say, should print
+ * its boot report slowly, not appear to have hung. */
+#define WAIT_TIMEOUT_MS   15000
+#define WAIT_SPIN_LIMIT   5000000u      /* used only when no clock exists yet */
+
+void keyboard_wait_any(void)
+{
+    /* Drop anything already buffered, so a keystroke typed earlier cannot
+     * satisfy, and instantly skip, the pause the caller just asked for. */
+    while (keyboard_available())
+        (void)keyboard_getc();
+
+    bool interrupts_on = (read_eflags() & (1u << 9)) != 0;
+
+    /* Two different ways in, depending on how far the kernel has booted. With
+     * interrupts running the IRQ handler owns port 0x60, so reading it here
+     * would race the handler for the same byte; wait on its buffer instead.
+     * Before that, nothing else is looking, so poll the controller directly. */
+    bool have_clock = interrupts_on && pit_hz() != 0;
+    uint32_t deadline = 0;
+    if (have_clock)
+        deadline = pit_ticks() + (WAIT_TIMEOUT_MS / pit_ms_per_tick());
+
+    uint32_t spins = 0;
+
+    for (;;) {
+        if (interrupts_on) {
+            if (keyboard_available()) {
+                (void)keyboard_getc();
+                return;
+            }
+        } else if (inb(PS2_STATUS) & PS2_STATUS_OUTPUT_FULL) {
+            uint8_t scancode = inb(PS2_DATA);
+            if (!(scancode & SC_RELEASED))
+                return;             /* a key went down */
+        }
+
+        if (have_clock) {
+            if ((int32_t)(pit_ticks() - deadline) >= 0)
+                return;
+        } else if (++spins > WAIT_SPIN_LIMIT) {
+            return;
+        }
+    }
+}

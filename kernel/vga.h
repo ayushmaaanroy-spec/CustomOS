@@ -16,4 +16,10 @@ void vga_set_color(enum vga_color fg, enum vga_color bg);
 void vga_putc(char c);
 void vga_write(const char *s);
 
+/*
+ * Stop after each screenful and wait for a key, like `more`. Only worth
+ * enabling when the screen is the *only* output.
+ */
+void vga_set_paging(bool enable);
+
 #endif /* KERNEL_VGA_H */
