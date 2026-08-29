@@ -3,7 +3,7 @@
 ; BIOS loads this to 0x7C00 and jumps here in 16 bit real mode with the drive
 ; number in DL. Nothing else is set up, no stack, no useful segments.
 ;
-; Sets up a stack, reads the kernel off disk, enables
+; Sets up a stack, reads the kernel off disk, grabs the memory map, enables
 ; A20, loads a flat GDT and switches to 32 bit protected mode.
 
 [bits 16]
@@ -21,6 +21,12 @@ KERNEL_OFF     equ 0x0000
 KERNEL_LBA     equ 1                 ; kernel starts in the sector after us
 PM_STACK_TOP   equ 0x00090000        ; protected-mode stack, below the EBDA
 
+; Where the BIOS memory map is left for the kernel. Sits above the bootloader
+; (which ends at 0x7E00) and below the kernel, so nothing overwrites it.
+E820_COUNT     equ 0x00008000        ; dword: number of entries that follow
+E820_ENTRIES   equ 0x00008004        ; 24 bytes each
+E820_MAX       equ 24
+
 ; Entry point
 start:
     cli
@@ -37,8 +43,43 @@ start:
     call print16
 
     call load_kernel
+    call detect_memory
     call enable_a20
     jmp  enter_pm                    ; does not return
+
+; detect_memory Ask the BIOS what memory actually exists, using INT
+; 15h/E820. Has to happen here while we're still in real mode.
+detect_memory:
+    mov di, E820_ENTRIES
+    xor ebx, ebx                     ; continuation value: 0 starts the walk
+    xor bp, bp                       ; entries stored so far
+
+.next:
+    mov eax, 0x0000E820
+    mov edx, 0x534D4150              ; 'SMAP', echoed back on success
+    mov ecx, 24
+    mov dword [di + 20], 1           ; ACPI 3.0 added a validity flag in the
+                                     ; 24th byte; older BIOSes ignore this, so
+                                     ; pre-setting it makes both behave alike
+    int 0x15
+    jc .done                         ; carry on the first call = unsupported
+    cmp eax, 0x534D4150
+    jne .done
+
+    jcxz .skip                       ; zero-length reply: nothing to record
+    inc bp
+    add di, 24
+
+.skip:
+    test ebx, ebx                    ; zero continuation = that was the last
+    jz .done
+    cmp bp, E820_MAX
+    jb .next
+
+.done:
+    mov [E820_COUNT], bp
+    mov word [E820_COUNT + 2], 0     ; the kernel reads the count as 32 bits
+    ret
 
 ; load_kernel Read KERNEL_SECTORS sectors from KERNEL_LBA into
 ; KERNEL_SEG:KERNEL_OFF. Using INT 13h AH=42h (the extended read) instead of

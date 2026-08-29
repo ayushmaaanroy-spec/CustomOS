@@ -12,6 +12,7 @@
 #include "pic.h"
 #include "keyboard.h"
 #include "pit.h"
+#include "e820.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -198,6 +199,28 @@ static void setup_interrupts(void)
             (elapsed >= expected && elapsed <= expected + 2) ? "OK" : "OFF RATE");
 }
 
+static void report_memory_map(void)
+{
+    uint32_t count = e820_count();
+    const struct e820_entry *e = e820_entries();
+
+    kprintf("[e820] %u regions reported by the firmware\n", count);
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t end = e[i].base + e[i].length;
+
+        /* Printed as full 64-bit values. Truncating to 32 bits made a machine
+         * with 16 GiB of RAM report regions that appeared to end before they
+         * began, the allocator ignores memory above 4 GiB, but the map
+         * should still describe it honestly. */
+        kprintf("[e820]   0x%08x%08x..0x%08x%08x  %-12s %u KiB\n",
+                (uint32_t)(e[i].base >> 32), (uint32_t)e[i].base,
+                (uint32_t)((end - 1) >> 32), (uint32_t)(end - 1),
+                e820_type_name(e[i].type),
+                (uint32_t)(e[i].length >> 10));
+    }
+}
+
 /* Idle without spinning. Checking then hlt'ing has a race: an interrupt in
  * between leaves the machine asleep with work already waiting. cli around the
  * check closes it, and "sti; hlt" closes the other end, since sti doesn't take
@@ -298,6 +321,8 @@ void kmain(void)
     report_memory_layout();
     verify_bss_cleared();
     kputs("\n");
+
+    report_memory_map();
 
     exercise_printf();
 
