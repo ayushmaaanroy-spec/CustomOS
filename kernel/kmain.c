@@ -13,6 +13,7 @@
 #include "keyboard.h"
 #include "pit.h"
 #include "e820.h"
+#include "pmm.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -221,6 +222,16 @@ static void report_memory_map(void)
     }
 }
 
+static void report_memory(void)
+{
+    report_memory_map();
+
+    kprintf("[pmm ] %u frames of %u KiB (%u MiB usable), %u used, %u free\n",
+            pmm_total_frames(), PAGE_SIZE / 1024,
+            (pmm_total_frames() * (PAGE_SIZE / 1024)) / 1024,
+            pmm_used_frames(), pmm_free_frames());
+}
+
 /* Idle without spinning. Checking then hlt'ing has a race: an interrupt in
  * between leaves the machine asleep with work already waiting. cli around the
  * check closes it, and "sti; hlt" closes the other end, since sti doesn't take
@@ -277,6 +288,7 @@ static void console_loop(void)
 
 void kmain(void)
 {
+    pmm_init();
 
     vga_init();
     /* Bring the UART up early; where it exists it is the primary channel,
@@ -322,7 +334,7 @@ void kmain(void)
     verify_bss_cleared();
     kputs("\n");
 
-    report_memory_map();
+    report_memory();
 
     exercise_printf();
 
