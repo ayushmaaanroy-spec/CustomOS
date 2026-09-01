@@ -39,6 +39,12 @@ static const char *const exception_names[32] = {
 };
 
 static irq_handler_fn irq_handlers[16];
+static page_fault_fn  page_fault_handler;
+
+void isr_set_page_fault_handler(page_fault_fn handler)
+{
+    page_fault_handler = handler;
+}
 
 void irq_install_handler(uint8_t irq, irq_handler_fn handler)
 {
@@ -91,6 +97,14 @@ void isr_dispatch(struct registers *r)
                     r->eip);
             return;
         }
+
+        /* A page fault is the one exception that is routinely *recoverable*:
+         * the address may simply not be backed yet. If the memory manager can
+         * satisfy it, IRET retries the faulting instruction and the code that
+         * triggered it never knows anything happened. */
+        if (r->vector == 14 && page_fault_handler &&
+            page_fault_handler(read_cr2(), r->err_code, r))
+            return;
 
         panic(r);
     }

@@ -14,6 +14,7 @@
 #include "pit.h"
 #include "e820.h"
 #include "pmm.h"
+#include "paging.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -222,6 +223,9 @@ static void report_memory_map(void)
     }
 }
 
+/* Report what pmm_init() and paging_init() already did. Split from the setup
+ * itself because on a UEFI machine the console does not exist until after
+ * paging has run, so the doing and the describing cannot be the same step. */
 static void report_memory(void)
 {
     report_memory_map();
@@ -230,6 +234,22 @@ static void report_memory(void)
             pmm_total_frames(), PAGE_SIZE / 1024,
             (pmm_total_frames() * (PAGE_SIZE / 1024)) / 1024,
             pmm_used_frames(), pmm_free_frames());
+
+    kprintf("[pg  ] identity map built from %u page tables, cr3 = 0x%08x\n",
+            paging_page_tables_used(), paging_cr3());
+
+    uint32_t cr0 = read_cr0();
+    kprintf("[pg  ] cr0 = 0x%08x  PG=%u WP=%u\n",
+            cr0, (cr0 >> 31) & 1, (cr0 >> 16) & 1);
+
+    /* Confirm the identity map really is the identity, rather than merely
+     * being present, a table built with the wrong shift still boots, it just
+     * points everywhere except where it claims to. */
+    uint32_t probe = (uint32_t)(uintptr_t)__kernel_start;
+    kprintf("[pg  ] resolve(0x%08x) -> 0x%08x : %s\n",
+            probe, paging_resolve(probe),
+            paging_resolve(probe) == probe ? "identity OK" : "WRONG");
+
 }
 
 /* Idle without spinning. Checking then hlt'ing has a race: an interrupt in
@@ -289,6 +309,7 @@ static void console_loop(void)
 void kmain(void)
 {
     pmm_init();
+    paging_init();
 
     vga_init();
     /* Bring the UART up early; where it exists it is the primary channel,

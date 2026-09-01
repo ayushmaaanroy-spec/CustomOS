@@ -18,6 +18,13 @@ struct registers {
 
 typedef void (*irq_handler_fn)(struct registers *regs);
 
+/* Page fault hook. Returns true if the fault was resolved and the faulting
+ * instruction should be retried, false to let it panic. */
+typedef bool (*page_fault_fn)(uint32_t cr2, uint32_t err_code,
+                              struct registers *regs);
+
+void isr_set_page_fault_handler(page_fault_fn handler);
+
 /* Register a handler for a hardware IRQ (0-15). The dispatcher acknowledges
  * the interrupt controller afterwards, so handlers must not send an EOI. */
 void irq_install_handler(uint8_t irq, irq_handler_fn handler);
