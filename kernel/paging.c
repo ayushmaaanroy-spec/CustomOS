@@ -15,9 +15,73 @@
 
 static uint32_t *page_directory;
 static uint32_t  page_tables_used;
+static uint32_t  faults_handled;
+
+static uint32_t demand_base;
+static uint32_t demand_length;
 
 /* Page directory entry bits that only mean anything for a 4 MiB page. */
 #define PDE_PS      0x080       /* this entry maps 4 MiB directly, no table  */
+#define PDE_PWT     0x008       /* write-through                             */
+#define PDE_PCD     0x010       /* cache disable                             */
+
+#define FOUR_MIB    0x400000u
+
+bool paging_pse36_supported(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(1));
+    return (edx & (1u << 17)) != 0;     /* CPUID.01H:EDX.PSE-36 */
+}
+
+/*
+ * Map `bytes` of physical memory at `phys` into a free slice of the virtual
+ * address space, using 4 MiB pages. This is the whole point of PSE-36.
+ */
+static uint32_t map_high_region(uint64_t phys, uint32_t bytes)
+{
+    uint32_t needed = (bytes + FOUR_MIB - 1) / FOUR_MIB;
+    if (needed == 0 || needed >= 1024)
+        return 0;
+
+    /* Search downward from just under 4 GiB for consecutive directory slots
+     * nothing else claimed. Overwriting an in-use entry would silently unmap
+     * whatever was there, and if that were RAM, the frame allocator would go
+     * on handing it out while writes landed on the screen instead. */
+    for (uint32_t dir = 1023 - needed; dir >= 1; dir--) {
+        bool free = true;
+        for (uint32_t i = 0; i < needed; i++) {
+            if (page_directory[dir + i] & PTE_PRESENT) {
+                free = false;
+                break;
+            }
+        }
+        if (!free)
+            continue;
+
+        for (uint32_t i = 0; i < needed; i++) {
+            uint64_t p = phys + (uint64_t)i * FOUR_MIB;
+
+            page_directory[dir + i] =
+                  (uint32_t)(p & 0xFFC00000u)                  /* bits 31:22 */
+                | (uint32_t)(((p >> 32) & 0xFF) << 13)         /* bits 39:32 */
+                | PTE_PRESENT | PTE_WRITE | PDE_PS
+                | PDE_PCD | PDE_PWT;                           /* uncached   */
+        }
+
+        return dir << 22;
+    }
+
+    return 0;
+}
+
+/* Guard against a handler that "fixes" a fault without actually fixing it: the
+ * instruction would retry, fault identically, and the machine would spin in the
+ * fault path forever with no output. */
+static uint32_t last_fault_addr;
+static uint32_t repeat_faults;
 
 static inline void invlpg(uint32_t virt)
 {
@@ -98,6 +162,53 @@ uint32_t paging_resolve(uint32_t virt)
     return (table[table_index] & PAGE_MASK) | (virt & 0xFFF);
 }
 
+void paging_set_demand_region(uint32_t base, uint32_t length)
+{
+    demand_base = base & PAGE_MASK;
+    demand_length = length;
+}
+
+/* Returns true if the fault was resolved and the faulting instruction should be
+ * retried; false to let it panic. */
+static bool on_page_fault(uint32_t cr2, uint32_t err, struct registers *regs)
+{
+    (void)regs;
+
+    if (cr2 == last_fault_addr) {
+        if (++repeat_faults > 3)
+            return false;       /* not making progress, let it panic */
+    } else {
+        last_fault_addr = cr2;
+        repeat_faults = 0;
+    }
+
+    /* Only a genuine miss is serviceable. A fault with PF_PRESENT set means the
+     * page is there and the access was illegal, writing a read-only page, or
+     * ring 3 touching kernel memory, and mapping something would paper over a
+     * real bug. */
+    if (err & PF_PRESENT)
+        return false;
+
+    if (demand_length == 0 ||
+        cr2 < demand_base ||
+        cr2 >= demand_base + demand_length)
+        return false;
+
+    uint32_t frame = pmm_alloc_frame();
+    if (frame == 0)
+        return false;
+
+    memset((void *)(uintptr_t)frame, 0, PAGE_SIZE);
+
+    if (!paging_map(cr2 & PAGE_MASK, frame, PTE_WRITE)) {
+        pmm_free_frame(frame);
+        return false;
+    }
+
+    faults_handled++;
+    return true;
+}
+
 void paging_init(void)
 {
     page_directory = (uint32_t *)(uintptr_t)pmm_alloc_frame();
@@ -130,15 +241,38 @@ void paging_init(void)
             paging_map((uint32_t)addr, (uint32_t)addr, PTE_WRITE);
     }
 
+    isr_set_page_fault_handler(on_page_fault);
+
     load_cr3((uint32_t)(uintptr_t)page_directory);
 
     /* PG turns the map on. WP is set at the same time so that a read-only page
      * is enforced even in ring 0, without it the kernel silently ignores its
      * own write protection, which makes it useless as a bug detector. */
+    /* CR4.PSE must be set before paging starts, or the 4 MiB entries written
+     * above are read as ordinary page-table pointers and the framebuffer
+     * mapping becomes garbage pointing at garbage. */
+    uint32_t cr4;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1u << 4);
+    __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+
     uint32_t cr0 = read_cr0();
     cr0 |= (1u << 31) | (1u << 16);
     __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
 }
 
+uint32_t paging_map_high(uint64_t phys, uint32_t bytes)
+{
+    uint32_t virt = map_high_region(phys & ~(uint64_t)(FOUR_MIB - 1), bytes + FOUR_MIB);
+    if (virt == 0)
+        return 0;
+
+    /* Reload CR3 to drop any stale translations for the range just claimed. */
+    load_cr3(read_cr3());
+
+    return virt + (uint32_t)(phys & (FOUR_MIB - 1));
+}
+
 uint32_t paging_page_tables_used(void) { return page_tables_used; }
+uint32_t paging_faults_handled(void)   { return faults_handled; }
 uint32_t paging_cr3(void)              { return read_cr3(); }

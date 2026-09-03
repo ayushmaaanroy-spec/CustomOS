@@ -201,6 +201,11 @@ static void setup_interrupts(void)
             (elapsed >= expected && elapsed <= expected + 2) ? "OK" : "OFF RATE");
 }
 
+/* Address used to demonstrate the fault path. Deliberately nowhere near real
+ * RAM: 3 GiB up, with no page table behind it, so the first touch must fault. */
+#define DEMAND_TEST_ADDR 0xC0000000u
+#define FOUR_MIB_STEP    0x00400000u
+
 static void report_memory_map(void)
 {
     uint32_t count = e820_count();
@@ -250,6 +255,34 @@ static void report_memory(void)
             probe, paging_resolve(probe),
             paging_resolve(probe) == probe ? "identity OK" : "WRONG");
 
+    /* Demand paging. The write below has no page behind it, so it faults; the
+     * handler allocates a frame, maps it, and IRET retries the instruction.
+     * From C's point of view the store simply worked. */
+    /* Pick an address nothing else claimed rather than trusting a constant.
+     * A fixed 0xC0000000 collided with the framebuffer on a machine with
+     * enough RAM to push it there, and a "demand paging" test that quietly
+     * writes over the console instead of faulting proves nothing. */
+    uint32_t demand_addr = 0;
+    for (uint32_t a = DEMAND_TEST_ADDR; a >= DEMAND_TEST_ADDR && a < 0xF0000000u;
+         a += FOUR_MIB_STEP) {
+        if (paging_resolve(a) == 0) {
+            demand_addr = a;
+            break;
+        }
+    }
+
+    if (demand_addr == 0) {
+        kputs("[pg  ] no unmapped address free for the demand-paging test\n");
+    } else {
+        paging_set_demand_region(demand_addr, PAGE_SIZE);
+
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)demand_addr;
+        *p = 0xDEADBEEF;
+
+        kprintf("[pg  ] demand-paged 0x%08x on first touch (%u fault), reads 0x%08x: %s\n",
+                demand_addr, paging_faults_handled(), *p,
+                (*p == 0xDEADBEEF && paging_faults_handled() == 1) ? "OK" : "FAILED");
+    }
 }
 
 /* Idle without spinning. Checking then hlt'ing has a race: an interrupt in

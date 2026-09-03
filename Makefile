@@ -9,6 +9,7 @@
 #    make run-serial boot it headless, serial only (good for piping/grepping)
 #    make debug      boot it stopped, waiting for gdb on :1234
 #    make gdb        attach gdb with kernel symbols loaded
+#    make test       boot headless with a timeout and check the output
 #    make clean
 
 # The bootloader reads exactly this many sectors. Kept in one place so the
@@ -88,7 +89,7 @@ IMAGE := $(BUILD)/os-image.bin
 QEMUFLAGS := -drive file=$(IMAGE),format=raw,if=ide,index=0,media=disk \
              -m 32 -no-reboot
 
-.PHONY: all run run-serial debug gdb clean info disasm-boot disasm-kernel
+.PHONY: all run run-serial debug gdb test clean info disasm-boot disasm-kernel
 
 all: $(IMAGE)
 
@@ -164,6 +165,36 @@ gdb:
 	    -ex 'break kmain' \
 	    -ex 'echo \n--- stopped before the bootloader runs.\n' \
 	    -ex 'echo --- `continue` to reach kmain, or `b *0x7c00` to catch stage 1.\n\n'
+
+# Non-interactive smoke test: boot, capture serial, look for the markers that
+# only appear if the whole path worked.
+test: $(IMAGE)
+	@echo "booting for 5s and checking serial output..."
+	@rm -f $(BUILD)/serial.log
+	@timeout 5 $(QEMU) $(QEMUFLAGS) -display none \
+	    -serial file:$(BUILD)/serial.log < /dev/null > /dev/null 2>&1 || true
+	@echo "--- serial.log ---"
+	@cat $(BUILD)/serial.log
+	@echo "------------------"
+	@grep -q "PE=1" $(BUILD)/serial.log \
+	  && grep -q "presence probe: PASS" $(BUILD)/serial.log \
+	  && grep -q "zeroed by the entry stub: OK" $(BUILD)/serial.log \
+	  && echo "PASS: reached 32-bit protected mode with a working UART" \
+	  || { echo "FAIL: expected markers missing"; exit 1; }
+	@echo
+	@echo "checking physical memory and paging..."
+	@grep -q "regions reported by the firmware" $(BUILD)/serial.log \
+	  && echo "PASS: E820 map survived the jump out of real mode" \
+	  || { echo "FAIL: no memory map"; exit 1; }
+	@# A map built with a wrong shift still boots, it just points everywhere
+	@# except where it claims to, so the identity is checked, not just PG.
+	@grep -q "PG=1 WP=1" $(BUILD)/serial.log \
+	  && grep -q "identity OK" $(BUILD)/serial.log \
+	  && echo "PASS: paging enabled and the identity map really is the identity" \
+	  || { echo "FAIL: paging"; exit 1; }
+	@grep -q "demand-paged .*(1 fault).*: OK" $(BUILD)/serial.log \
+	  && echo "PASS: page fault serviced and the instruction retried" \
+	  || { echo "FAIL: demand paging"; exit 1; }
 
 # Disassemble the boot sector as 16-bit code, useful when it faults before
 # any output exists.
