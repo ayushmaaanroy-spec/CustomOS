@@ -5,6 +5,7 @@
 #include "paging.h"
 #include "pmm.h"
 #include "e820.h"
+#include "bootinfo.h"
 #include "isr.h"
 #include "cpu.h"
 #include "string.h"
@@ -19,6 +20,8 @@ static uint32_t  faults_handled;
 
 static uint32_t demand_base;
 static uint32_t demand_length;
+
+static uint32_t fb_window;      /* virtual address the framebuffer lives at */
 
 /* Page directory entry bits that only mean anything for a 4 MiB page. */
 #define PDE_PS      0x080       /* this entry maps 4 MiB directly, no table  */
@@ -241,6 +244,36 @@ void paging_init(void)
             paging_map((uint32_t)addr, (uint32_t)addr, PTE_WRITE);
     }
 
+    /*
+     * The framebuffer is device memory, well outside anything E820 calls
+     * usable, so the loop above never touched it. Without an explicit
+     * mapping the first character drawn after paging comes on would
+     * page-fault, and on a machine where the framebuffer is the only
+     * console, the panic reporting that fault would have nowhere to appear.
+     */
+    const struct bootinfo *bi = (const struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    if (bi->magic == BOOTINFO_MAGIC && (bi->flags & BOOTINFO_FLAG_FRAMEBUFFER)) {
+        uint64_t fb_bytes = (uint64_t)bi->fb_pitch * bi->fb_height * 4;
+
+        if (bi->fb_base + fb_bytes <= 0xFFFFF000ULL) {
+            /* Below 4 GiB: an ordinary identity mapping reaches it. */
+            uint64_t start = bi->fb_base & ~(uint64_t)0xFFF;
+            uint64_t end   = bi->fb_base + fb_bytes;
+
+            for (uint64_t addr = start; addr < end; addr += PAGE_SIZE)
+                paging_map((uint32_t)addr, (uint32_t)addr, PTE_WRITE);
+
+            fb_window = (uint32_t)bi->fb_base;
+        } else {
+            /* Above 4 GiB: no 32-bit page table entry can name it, so it gets
+             * a PSE-36 window instead and the console uses that address. */
+            uint32_t base = map_high_region(bi->fb_base & ~(uint64_t)(FOUR_MIB - 1),
+                                            (uint32_t)fb_bytes + FOUR_MIB);
+            if (base)
+                fb_window = base + (uint32_t)(bi->fb_base & (FOUR_MIB - 1));
+        }
+    }
+
     isr_set_page_fault_handler(on_page_fault);
 
     load_cr3((uint32_t)(uintptr_t)page_directory);
@@ -260,6 +293,8 @@ void paging_init(void)
     cr0 |= (1u << 31) | (1u << 16);
     __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
 }
+
+uint32_t paging_framebuffer_window(void) { return fb_window; }
 
 uint32_t paging_map_high(uint64_t phys, uint32_t bytes)
 {

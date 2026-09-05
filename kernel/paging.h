@@ -22,6 +22,11 @@ void paging_unmap(uint32_t virt);
 /* Physical address backing a virtual one, or 0 if unmapped. */
 uint32_t paging_resolve(uint32_t virt);
 
+/* Virtual address the framebuffer is reachable at once paging is on, or 0 if
+ * there is none. Identity for a framebuffer below 4 GiB; a PSE-36 window
+ * otherwise, because a 32-bit page table entry cannot hold the real address. */
+uint32_t paging_framebuffer_window(void);
+
 bool     paging_pse36_supported(void);
 
 /* Map physical memory that a 32-bit page table entry cannot name, using 4 MiB
