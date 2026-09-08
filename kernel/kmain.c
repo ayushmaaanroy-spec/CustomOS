@@ -345,6 +345,7 @@ void kmain(void)
     paging_init();
 
     vga_init();
+
     /* Bring the UART up early; where it exists it is the primary channel,
      * because unlike a screen its output can be captured and grepped. */
     int uart_status = serial_init();
@@ -374,6 +375,7 @@ void kmain(void)
             (unsigned)(lsr & 0x01),
             (unsigned)((lsr >> 1) & 1));
     kputs("\n");
+
 
     setup_interrupts();
     kputs("\n");
