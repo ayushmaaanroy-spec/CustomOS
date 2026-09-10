@@ -13,6 +13,10 @@ void fb_putc(char c);
 void fb_write(const char *s);
 void fb_clear(void);
 
+/* Hold at each screenful and wait for a key, as vga.c does. Needed for the
+ * same reason: a UEFI-only machine has no serial port to capture the report. */
+void fb_set_paging(bool enable);
+
 uint32_t fb_width_chars(void);
 uint32_t fb_height_chars(void);
 

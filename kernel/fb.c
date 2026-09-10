@@ -21,6 +21,10 @@ static uint32_t cols, rows;
 static uint32_t cur_col, cur_row;
 static bool     ready;
 
+static bool     paged;
+static uint32_t lines_since_pause;
+static bool     in_pause;
+
 static inline uint32_t encode(uint32_t rgb)
 {
     if (!swap_rb)
@@ -136,11 +140,36 @@ static void scroll(void)
     cur_row = rows - 1;
 }
 
+void fb_set_paging(bool enable)
+{
+    paged = enable;
+    lines_since_pause = 0;
+}
+
+static void pause_for_key(void)
+{
+    in_pause = true;
+
+    fb_write("-- more --");
+    keyboard_wait_any();
+
+    for (uint32_t x = 0; x < fb_w; x++)
+        for (uint32_t y = 0; y < FONT_HEIGHT; y++)
+            framebuffer[(cur_row * FONT_HEIGHT + y) * fb_pitch + x] = encode(BG_COLOUR);
+
+    cur_col = 0;
+    lines_since_pause = 0;
+    in_pause = false;
+}
+
 static void newline(void)
 {
     cur_col = 0;
     if (++cur_row >= rows)
         scroll();
+
+    if (paged && !in_pause && ++lines_since_pause >= rows - 1)
+        pause_for_key();
 }
 
 void fb_putc(char c)

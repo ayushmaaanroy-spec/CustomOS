@@ -89,6 +89,10 @@ IMAGE := $(BUILD)/os-image.bin
 QEMUFLAGS := -drive file=$(IMAGE),format=raw,if=ide,index=0,media=disk \
              -m 32 -no-reboot
 
+# Kept off the build dir on purpose: under WSL that lives on a Windows mount,
+# which cannot host a unix domain socket.
+QMP_SOCK := /tmp/x86os-qmp.sock
+
 .PHONY: all run run-serial debug gdb test clean info disasm-boot disasm-kernel
 
 all: $(IMAGE)
@@ -195,6 +199,58 @@ test: $(IMAGE)
 	@grep -q "demand-paged .*(1 fault).*: OK" $(BUILD)/serial.log \
 	  && echo "PASS: page fault serviced and the instruction retried" \
 	  || { echo "FAIL: demand paging"; exit 1; }
+	@echo
+	@echo "checking the COM1 receive path..."
+	@rm -f $(BUILD)/echo.log
+	@printf 'serial-rx-ok' | timeout 5 $(QEMU) $(QEMUFLAGS) -display none \
+	    -serial stdio > $(BUILD)/echo.log 2>&1 || true
+	@# Fed at t=0, before the kernel has initialised the port. Any write to
+	@# FCR would reset the receiver and silently eat a byte here, which is
+	@# why serial.c never touches it, this would read "erial-rx-ok".
+	@grep -aq "kernel> serial-rx-ok" $(BUILD)/echo.log \
+	  && echo "PASS: all input echoed, including the byte that arrived pre-init" \
+	  || { echo "FAIL: input dropped, see $(BUILD)/echo.log"; exit 1; }
+	@echo
+	@echo "checking the no-serial path (screen-only machine)..."
+	@rm -f $(BUILD)/vga.txt $(QMP_SOCK)
+	@# -nodefaults removes the serial device entirely, so reads from 0x3F8
+	@# float high and every status bit reads as set. Any loop polling one of
+	@# them without a bound spins forever, which is exactly how this
+	@# configuration used to hang, with no output to say so.
+	@timeout 25 $(QEMU) -nodefaults \
+	    -drive file=$(IMAGE),format=raw,if=ide,index=0,media=disk \
+	    -device VGA -m 32 -no-reboot -display none \
+	    -qmp unix:$(QMP_SOCK),server=on,wait=off \
+	    < /dev/null > /dev/null 2>&1 & \
+	 python3 tools/qmp_vgadump.py $(QMP_SOCK) --delay 3 \
+	    --raw $(BUILD)/vga.bin --out $(BUILD)/vga.txt --quit; \
+	 wait
+	@grep -q "no UART present" $(BUILD)/vga.txt \
+	  && echo "PASS: boots with no serial port instead of hanging" \
+	  || { echo "FAIL: no VGA output, see $(BUILD)/vga.txt"; exit 1; }
+	@grep -q -e "-- more --" $(BUILD)/vga.txt \
+	  && echo "PASS: screen-only boot holds each page instead of scrolling away" \
+	  || { echo "FAIL: pager did not engage"; cat $(BUILD)/vga.txt; exit 1; }
+	@echo
+	@echo "checking interrupts and the PS/2 keyboard..."
+	@rm -f $(BUILD)/kbd.log $(QMP_SOCK)
+	@# The guest is shut down over QMP rather than with pkill: any pattern
+	@# broad enough to match qemu also matches this recipe's own shell, whose
+	@# command line contains the expanded qemu invocation verbatim.
+	@timeout 20 $(QEMU) $(QEMUFLAGS) -display none \
+	    -serial file:$(BUILD)/kbd.log \
+	    -qmp unix:$(QMP_SOCK),server=on,wait=off \
+	    < /dev/null > /dev/null 2>&1 & \
+	 python3 tools/qmp_keys.py $(QMP_SOCK) --ready-file $(BUILD)/kbd.log --quit; \
+	 wait
+	@grep -q "vector 3 (breakpoint) dispatched" $(BUILD)/kbd.log \
+	  && echo "PASS: IDT dispatches, int3 handled and returned" \
+	  || { echo "FAIL: int3 was not dispatched"; exit 1; }
+	@# "AB1" not "AB!": caps lock must invert letters only.
+	@grep -aq "kernel> Typed on PS2 AB1" $(BUILD)/kbd.log \
+	  && echo "PASS: IRQ1 keyboard decodes shift, caps lock and digits" \
+	  || { echo "FAIL: keyboard output wrong, see $(BUILD)/kbd.log"; \
+	       grep -a "kernel>" $(BUILD)/kbd.log; exit 1; }
 
 # Disassemble the boot sector as 16-bit code, useful when it faults before
 # any output exists.
