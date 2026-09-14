@@ -260,6 +260,59 @@ disasm-boot: $(BUILD)/boot.bin
 disasm-kernel: $(BUILD)/kernel.elf
 	$(OBJDUMP) -d -M intel $<
 
+#  UEFI boot path
+#
+#  A second bootloader for machines with no BIOS left. Same kernel: the loader
+#  ends by dropping the CPU out of long mode into the 32-bit protected mode the
+#  kernel already expects, so nothing below entry.asm knows which way it came.
+
+EFI_CC          := x86_64-w64-mingw32-gcc
+UEFI_BUILD      := $(BUILD)/uefi
+ESP             := $(UEFI_BUILD)/esp.img
+OVMF_CODE       := /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS_SRC   := /usr/share/OVMF/OVMF_VARS_4M.fd
+
+# -fshort-wchar : L"..." must be CHAR16, as UEFI expects, not 32-bit wchar_t
+# -mno-red-zone : firmware may interrupt us; the red zone would be clobbered
+# --subsystem,10: PE subsystem 10 = EFI application
+EFI_CFLAGS := -ffreestanding -fno-stack-protector -fno-stack-check \
+              -fshort-wchar -mno-red-zone -maccumulate-outgoing-args \
+              -Wall -Wextra -O2 -I kernel -I $(UEFI_BUILD)
+
+.PHONY: uefi run-uefi
+
+uefi: $(ESP)
+
+$(UEFI_BUILD):
+	mkdir -p $(UEFI_BUILD)
+
+$(UEFI_BUILD)/BOOTX64.EFI: uefi/main.c uefi/efi.h kernel/bootinfo.h | $(UEFI_BUILD)
+	$(EFI_CC) $(EFI_CFLAGS) -c uefi/main.c -o $(UEFI_BUILD)/main.o
+	$(EFI_CC) -nostdlib -Wl,--subsystem,10 -Wl,-e,efi_main \
+	    -o $@ $(UEFI_BUILD)/main.o
+	@echo "  BOOTX64.EFI : $$(wc -c < $@) bytes"
+
+# A bare FAT volume, which OVMF boots directly. Enough for testing in QEMU.
+$(ESP): $(UEFI_BUILD)/BOOTX64.EFI $(BUILD)/kernel.bin
+	rm -f $@
+	dd if=/dev/zero of=$@ bs=1M count=48 status=none
+	mformat -i $@ -F ::
+	mmd -i $@ ::/EFI
+	mmd -i $@ ::/EFI/BOOT
+	mcopy -i $@ $(UEFI_BUILD)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i $@ $(BUILD)/kernel.bin ::/kernel.bin
+	@echo "  esp.img     : built"
+
+run-uefi: $(ESP)
+	cp $(OVMF_VARS_SRC) $(UEFI_BUILD)/OVMF_VARS.fd
+	$(QEMU_X64) \
+	    -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
+	    -drive if=pflash,format=raw,unit=1,file=$(UEFI_BUILD)/OVMF_VARS.fd \
+	    -drive file=$(ESP),format=raw,if=ide \
+	    -m 256 -net none -serial stdio
+
+QEMU_X64 := qemu-system-x86_64
+
 clean:
 	rm -rf $(BUILD)
 
