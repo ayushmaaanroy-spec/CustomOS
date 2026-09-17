@@ -7,14 +7,17 @@
 #include "console.h"
 #include "serial.h"
 #include "vga.h"
+#include "fb.h"
 
 static bool sink_vga;
 static bool sink_serial;
+static bool sink_fb;
 
-void console_init(bool use_vga, bool use_serial)
+void console_init(bool use_vga, bool use_serial, bool use_fb)
 {
     sink_vga = use_vga;
     sink_serial = use_serial;
+    sink_fb = use_fb;
 }
 
 void kputc(char c)
@@ -23,6 +26,8 @@ void kputc(char c)
         serial_putc(c);
     if (sink_vga)
         vga_putc(c);
+    if (sink_fb)
+        fb_putc(c);
 }
 
 void kputs(const char *s)

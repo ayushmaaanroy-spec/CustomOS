@@ -4,6 +4,7 @@
  */
 
 #include "efi.h"
+#include "bootinfo.h"
 
 static EFI_SYSTEM_TABLE  *ST;
 static EFI_BOOT_SERVICES *BS;
@@ -110,6 +111,107 @@ static void pause_here(unsigned seconds)
     }
 }
 
+/* graphics */
+
+static EFI_GRAPHICS_OUTPUT_PROTOCOL *locate_gop(void)
+{
+    EFI_GUID gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+
+    EFI_STATUS status = BS->LocateProtocol(&gop_guid, NULL, (void **)&gop);
+    if (EFI_ERROR(status))
+        return NULL;
+
+    return gop;
+}
+
+static void report_gop(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+    if (!gop) {
+        print(L"[gop ] no graphics output protocol\n");
+        return;
+    }
+
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = gop->Mode->Info;
+
+    print(L"[gop ] mode ");
+    print_dec(gop->Mode->Mode);
+    print(L" of ");
+    print_dec(gop->Mode->MaxMode);
+    print(L"  ");
+    print_dec(info->HorizontalResolution);
+    print(L"x");
+    print_dec(info->VerticalResolution);
+    print(L"  pitch ");
+    print_dec(info->PixelsPerScanLine);
+    print(L"\n");
+
+    print(L"[gop ] framebuffer ");
+    print_hex(gop->Mode->FrameBufferBase, 16);
+    print(L"  size ");
+    print_dec(gop->Mode->FrameBufferSize);
+    print(L" bytes\n");
+
+    print(L"[gop ] pixel format ");
+    switch (info->PixelFormat) {
+    case PixelRedGreenBlueReserved8BitPerColor: print(L"RGBX8888\n"); break;
+    case PixelBlueGreenRedReserved8BitPerColor: print(L"BGRX8888\n"); break;
+    case PixelBitMask:                          print(L"bitmask\n");  break;
+    case PixelBltOnly:                          print(L"blt-only (no linear framebuffer!)\n"); break;
+    default:                                    print(L"unknown\n");  break;
+    }
+}
+
+static void write_bootinfo(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+    struct bootinfo *bi = (struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+
+    for (size_t i = 0; i < sizeof(*bi); i++)
+        ((volatile uint8_t *)bi)[i] = 0;
+
+    bi->magic = BOOTINFO_MAGIC;
+    bi->flags = 0;
+
+    /*
+     * Real machines put the framebuffer wherever the GPU's BAR lands, and
+     * that is routinely above 4 GiB, this laptop reports 0xFB00000000,
+     * about 1004 GiB up. A 32-bit kernel still gets there, but only through
+     * PSE-36: a 4 MiB page directory entry carries physical address bits
+     * 39:32, which is a 40-bit reach.
+     */
+    bool fb_reachable = gop &&
+        (gop->Mode->FrameBufferBase + gop->Mode->FrameBufferSize) <= (1ULL << 40);
+
+    if (gop && !fb_reachable) {
+        print(L"[efi ] WARNING: framebuffer at ");
+        print_hex(gop->Mode->FrameBufferBase, 16);
+        print(L" is beyond 40 bits, even PSE-36 cannot reach it.\n");
+    }
+
+    if (gop && fb_reachable && gop->Mode->FrameBufferBase >= 0x100000000ULL) {
+        print(L"[efi ] note: framebuffer is above 4 GiB; kernel will map it with PSE-36\n");
+    }
+
+    if (gop && fb_reachable && gop->Mode->Info->PixelFormat != PixelBltOnly) {
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = gop->Mode->Info;
+
+        bi->flags |= BOOTINFO_FLAG_FRAMEBUFFER;
+        bi->fb_base   = gop->Mode->FrameBufferBase;
+        bi->fb_width  = info->HorizontalResolution;
+        bi->fb_height = info->VerticalResolution;
+        bi->fb_pitch  = info->PixelsPerScanLine;
+        bi->fb_pixel_format =
+            (info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor)
+                ? BOOTINFO_PIXEL_BGRX : BOOTINFO_PIXEL_RGBX;
+    }
+
+    print(L"[efi ] bootinfo at ");
+    print_hex(BOOTINFO_ADDR, 8);
+    print(L", flags ");
+    print_hex(bi->flags, 2);
+    print(L"\n");
+}
+
 /* entry */
 
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
@@ -153,6 +255,11 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
     print(L"  PG=");
     print_dec((cr0 >> 31) & 1);
     print(L"  long mode active\n");
+
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = locate_gop();
+    report_gop(gop);
+
+    write_bootinfo(gop);
 
     pause_here(15);
 

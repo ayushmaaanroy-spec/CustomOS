@@ -9,7 +9,7 @@ typedef void (*putc_fn)(char);
 
 /* Choose where console output goes. Either may be disabled; with both off,
  * kprintf becomes a no-op rather than faulting. */
-void console_init(bool use_vga, bool use_serial);
+void console_init(bool use_vga, bool use_serial, bool use_fb);
 
 void kputc(char c);
 void kputs(const char *s);

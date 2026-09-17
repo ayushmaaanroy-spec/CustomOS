@@ -15,6 +15,8 @@
 #include "e820.h"
 #include "pmm.h"
 #include "paging.h"
+#include "fb.h"
+#include "bootinfo.h"
 
 /* Section bounds emitted by linker.ld. Only their addresses are meaningful,
  * the objects themselves have no contents, which is why they are declared as
@@ -247,6 +249,17 @@ static void report_memory(void)
     kprintf("[pg  ] cr0 = 0x%08x  PG=%u WP=%u\n",
             cr0, (cr0 >> 31) & 1, (cr0 >> 16) & 1);
 
+    const struct bootinfo *bi = (const struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    if (bi->magic == BOOTINFO_MAGIC && (bi->flags & BOOTINFO_FLAG_FRAMEBUFFER)) {
+        kprintf("[fb  ] %ux%u pitch %u  physical 0x%08x%08x\n",
+                bi->fb_width, bi->fb_height, bi->fb_pitch,
+                (uint32_t)(bi->fb_base >> 32), (uint32_t)bi->fb_base);
+        kprintf("[fb  ] reachable at 0x%08x  (%s, pse36 %s)\n",
+                paging_framebuffer_window(),
+                bi->fb_base >= 0x100000000ULL ? "PSE-36 window" : "identity",
+                paging_pse36_supported() ? "supported" : "ABSENT");
+    }
+
     /* Confirm the identity map really is the identity, rather than merely
      * being present, a table built with the wrong shift still boots, it just
      * points everywhere except where it claims to. */
@@ -341,22 +354,41 @@ static void console_loop(void)
 
 void kmain(void)
 {
+    /*
+     * Memory management comes before the console, which is the opposite of
+     * the obvious order and is forced by real hardware: this laptop's
+     * framebuffer is at 0xFB00000000, a thousand gigabytes up, and no
+     * 32-bit address reaches it until paging has built a PSE-36 window.
+     * There is literally nowhere to print to until the page tables exist.
+     */
     pmm_init();
     paging_init();
 
-    vga_init();
+    /*
+     * Which consoles exist depends entirely on how we were booted. A UEFI
+     * machine hands over a framebuffer and typically has neither VGA text
+     * mode nor a serial port; a BIOS machine has VGA text and usually a
+     * UART, and left no framebuffer behind.
+     */
+    bool have_fb = fb_init();
+
+    if (!have_fb)
+        vga_init();
 
     /* Bring the UART up early; where it exists it is the primary channel,
      * because unlike a screen its output can be captured and grepped. */
     int uart_status = serial_init();
 
-    console_init(true, uart_status == 0);
+    console_init(!have_fb, uart_status == 0, have_fb);
 
     /* With a working UART the whole report is captured on the host and the
      * 25-line screen does not matter. Without one the screen is all there is,
      * and 59 lines of boot report would scroll 34 of them away unread, so
      * hold the display at each page instead. */
-    vga_set_paging(uart_status != 0);
+    if (have_fb)
+        fb_set_paging(uart_status != 0);
+    else
+        vga_set_paging(uart_status != 0);
 
     print_banner();
 
@@ -376,6 +408,12 @@ void kmain(void)
             (unsigned)((lsr >> 1) & 1));
     kputs("\n");
 
+    /*
+     * Interrupts first, before the long report rather than after it. The
+     * report is 59 lines and the screen holds 25, so on a machine with no
+     * serial port the pager has to hold each page, and it can only wait for
+     * a keypress properly once IRQ1 and the timer are running.
+     */
 
     setup_interrupts();
     kputs("\n");
