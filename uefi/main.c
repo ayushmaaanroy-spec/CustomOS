@@ -6,8 +6,26 @@
 #include "efi.h"
 #include "bootinfo.h"
 
+#define KERNEL_LOAD_ADDR   0x00010000u
 static EFI_SYSTEM_TABLE  *ST;
 static EFI_BOOT_SERVICES *BS;
+
+/*
+ * Everything printed is also accumulated here, as plain ASCII, and written
+ * to the boot device before control leaves the firmware. On a machine with
+ * no serial port the screen is the only console, and if the kernel faults
+ * the firmware resets and repaints it before anything can be read, which
+ * turns a diagnosable failure into an unreadable reboot loop.
+ */
+#define LOG_CAPACITY 8192
+static char   log_buffer[LOG_CAPACITY];
+static size_t log_used;
+
+static void log_char(char c)
+{
+    if (log_used < LOG_CAPACITY - 1)
+        log_buffer[log_used++] = c;
+}
 
 /*
  * --- output
@@ -44,6 +62,10 @@ static void print(const CHAR16 *s)
     size_t n = 0;
 
     for (const CHAR16 *p = s; *p; p++) {
+        if (*p == L'\n')
+            log_char('\r');
+        log_char((char)*p);
+
         if (n >= (sizeof(buf) / sizeof(buf[0])) - 3) {
             buf[n] = 0;
             if (ST && ST->ConOut)
@@ -89,6 +111,12 @@ static void print_dec(uint64_t value)
     }
 
     print(&buf[i]);
+}
+
+static void halt(void)
+{
+    for (;;)
+        __asm__ volatile ("cli; hlt");
 }
 
 /*
@@ -162,6 +190,77 @@ static void report_gop(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
     }
 }
 
+/* loading the kernel */
+
+static bool load_kernel(EFI_HANDLE image_handle)
+{
+    EFI_GUID li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_GUID fi_guid = EFI_FILE_INFO_GUID;
+
+    /* Each step reports itself: "could not load the kernel" is not a
+     * diagnosis, and with no debugger on the far side of the firmware the
+     * failing call has to name itself. */
+    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
+    if (EFI_ERROR(BS->HandleProtocol(image_handle, &li_guid, (void **)&loaded))) {
+        print(L"[efi ]   HandleProtocol(LoadedImage) failed\n");
+        return false;
+    }
+
+    /* The volume we were loaded from, so the kernel is read off the same
+     * stick, whatever the firmware decided to call it. */
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    if (EFI_ERROR(BS->HandleProtocol(loaded->DeviceHandle, &fs_guid, (void **)&fs))) {
+        print(L"[efi ]   HandleProtocol(SimpleFileSystem) failed\n");
+        return false;
+    }
+
+    EFI_FILE_PROTOCOL *root = NULL, *file = NULL;
+    if (EFI_ERROR(fs->OpenVolume(fs, &root))) {
+        print(L"[efi ]   OpenVolume failed\n");
+        return false;
+    }
+    if (EFI_ERROR(root->Open(root, &file, L"\\kernel.bin", EFI_FILE_MODE_READ, 0))) {
+        print(L"[efi ]   Open(\\kernel.bin) failed\n");
+        return false;
+    }
+
+    uint8_t info_buf[512];
+    UINTN info_size = sizeof(info_buf);
+    if (EFI_ERROR(file->GetInfo(file, &fi_guid, &info_size, info_buf))) {
+        print(L"[efi ]   GetInfo failed\n");
+        return false;
+    }
+
+    UINTN size = (UINTN)((EFI_FILE_INFO *)info_buf)->FileSize;
+
+    /* The kernel is linked to run at a fixed address, so this has to land
+     * exactly there, AllocateAddress, not "wherever is convenient". */
+    uint64_t addr = KERNEL_LOAD_ADDR;
+    UINTN pages = (size + 0xFFF) / 0x1000;
+    if (EFI_ERROR(BS->AllocatePages(AllocateAddress, EfiLoaderData, pages, &addr))) {
+        print(L"[efi ] could not reserve ");
+        print_hex(KERNEL_LOAD_ADDR, 8);
+        print(L", firmware is using it\n");
+        return false;
+    }
+
+    UINTN read_size = size;
+    if (EFI_ERROR(file->Read(file, &read_size, (void *)(uintptr_t)KERNEL_LOAD_ADDR)))
+        return false;
+
+    file->Close(file);
+    root->Close(root);
+
+    print(L"[efi ] kernel.bin: ");
+    print_dec(read_size);
+    print(L" bytes at ");
+    print_hex(KERNEL_LOAD_ADDR, 8);
+    print(L"\n");
+
+    return read_size == size;
+}
+
 static void write_bootinfo(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
 {
     struct bootinfo *bi = (struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
@@ -212,6 +311,48 @@ static void write_bootinfo(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
     print(L"\n");
 }
 
+/*
+ * Append everything printed so far to \xoslog.txt on the boot device.
+ * Appending rather than overwriting is deliberate: if the machine is stuck
+ * in a reboot loop, each attempt leaves its own entry, and the count of
+ * entries is itself the evidence that it is looping.
+ */
+static bool write_log(EFI_HANDLE image_handle)
+{
+    EFI_GUID li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+
+    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
+    if (EFI_ERROR(BS->HandleProtocol(image_handle, &li_guid, (void **)&loaded)))
+        return false;
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    if (EFI_ERROR(BS->HandleProtocol(loaded->DeviceHandle, &fs_guid, (void **)&fs)))
+        return false;
+
+    EFI_FILE_PROTOCOL *root = NULL, *file = NULL;
+    if (EFI_ERROR(fs->OpenVolume(fs, &root)))
+        return false;
+
+    EFI_STATUS status = root->Open(root, &file, L"\\xoslog.txt",
+                                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE |
+                                   EFI_FILE_MODE_CREATE, 0);
+    if (EFI_ERROR(status)) {
+        root->Close(root);
+        return false;
+    }
+
+    file->SetPosition(file, EFI_FILE_POSITION_END);
+
+    UINTN n = log_used;
+    status = file->Write(file, &n, log_buffer);
+
+    file->Close(file);
+    root->Close(root);
+
+    return !EFI_ERROR(status);
+}
+
 /* entry */
 
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
@@ -259,7 +400,14 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = locate_gop();
     report_gop(gop);
 
+    if (!load_kernel(image_handle)) {
+        print(L"[efi ] FATAL: could not load kernel.bin\n");
+        halt();
+    }
+
     write_bootinfo(gop);
+
+    write_log(image_handle);
 
     pause_here(15);
 

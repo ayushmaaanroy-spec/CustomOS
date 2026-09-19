@@ -263,4 +263,76 @@ typedef struct _EFI_GRAPHICS_OUTPUT_PROTOCOL {
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
 
+/* loaded image & file system */
+
+#define EFI_LOADED_IMAGE_PROTOCOL_GUID \
+    { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+#define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID \
+    { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+/* NB: this one starts with a bare UINT32 Revision, *not* an EFI_TABLE_HEADER
+ * like the system and boot-services tables do. Getting that wrong shifts every
+ * following field by 20 bytes and DeviceHandle silently reads nonsense. */
+typedef struct {
+    uint32_t          Revision;
+    EFI_HANDLE        ParentHandle;
+    EFI_SYSTEM_TABLE *SystemTable;
+    EFI_HANDLE        DeviceHandle;
+    void             *FilePath;
+    void             *Reserved;
+    uint32_t          LoadOptionsSize;
+    void             *LoadOptions;
+    void             *ImageBase;
+    uint64_t          ImageSize;
+    EFI_MEMORY_TYPE   ImageCodeType;
+    EFI_MEMORY_TYPE   ImageDataType;
+    void             *Unload;
+} EFI_LOADED_IMAGE_PROTOCOL;
+
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
+
+/* Passed to SetPosition to mean "the end of the file", i.e. append. */
+#define EFI_FILE_POSITION_END 0xFFFFFFFFFFFFFFFFULL
+
+struct _EFI_FILE_PROTOCOL;
+
+typedef struct _EFI_FILE_PROTOCOL {
+    uint64_t    Revision;
+    EFI_STATUS (*Open)(struct _EFI_FILE_PROTOCOL *This, struct _EFI_FILE_PROTOCOL **NewHandle,
+                       CHAR16 *FileName, uint64_t OpenMode, uint64_t Attributes);
+    EFI_STATUS (*Close)(struct _EFI_FILE_PROTOCOL *This);
+    void       *Delete;
+    EFI_STATUS (*Read)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (*Write)(struct _EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (*GetPosition)(struct _EFI_FILE_PROTOCOL *This, uint64_t *Position);
+    EFI_STATUS (*SetPosition)(struct _EFI_FILE_PROTOCOL *This, uint64_t Position);
+    EFI_STATUS (*GetInfo)(struct _EFI_FILE_PROTOCOL *This, EFI_GUID *InformationType,
+                          UINTN *BufferSize, void *Buffer);
+    void       *SetInfo;
+    void       *Flush;
+} EFI_FILE_PROTOCOL;
+
+typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+    uint64_t    Revision;
+    EFI_STATUS (*OpenVolume)(struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
+                             EFI_FILE_PROTOCOL **Root);
+} EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+
+#define EFI_FILE_INFO_GUID \
+    { 0x09576e92, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+typedef struct {
+    uint64_t Size;
+    uint64_t FileSize;
+    uint64_t PhysicalSize;
+    uint8_t  CreateTime[16];
+    uint8_t  LastAccessTime[16];
+    uint8_t  ModificationTime[16];
+    uint64_t Attribute;
+    CHAR16   FileName[1];
+} EFI_FILE_INFO;
+
 #endif /* UEFI_EFI_H */
