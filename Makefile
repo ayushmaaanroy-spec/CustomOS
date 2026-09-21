@@ -267,6 +267,7 @@ disasm-kernel: $(BUILD)/kernel.elf
 #  kernel already expects, so nothing below entry.asm knows which way it came.
 
 EFI_CC          := x86_64-w64-mingw32-gcc
+EFI_TRAMP_ADDR  := 0x70000
 UEFI_BUILD      := $(BUILD)/uefi
 ESP             := $(UEFI_BUILD)/esp.img
 OVMF_CODE       := /usr/share/OVMF/OVMF_CODE_4M.fd
@@ -286,7 +287,12 @@ uefi: $(ESP)
 $(UEFI_BUILD):
 	mkdir -p $(UEFI_BUILD)
 
-$(UEFI_BUILD)/BOOTX64.EFI: uefi/main.c uefi/efi.h kernel/bootinfo.h | $(UEFI_BUILD)
+$(UEFI_BUILD)/trampoline.h: uefi/trampoline.asm | $(UEFI_BUILD)
+	$(ASM) -f bin -DTRAMPOLINE_ADDR=$(EFI_TRAMP_ADDR) \
+	    -o $(UEFI_BUILD)/trampoline.bin $<
+	python3 tools/bin2c.py $(UEFI_BUILD)/trampoline.bin $@ trampoline_bin
+
+$(UEFI_BUILD)/BOOTX64.EFI: uefi/main.c uefi/efi.h kernel/bootinfo.h $(UEFI_BUILD)/trampoline.h
 	$(EFI_CC) $(EFI_CFLAGS) -c uefi/main.c -o $(UEFI_BUILD)/main.o
 	$(EFI_CC) -nostdlib -Wl,--subsystem,10 -Wl,-e,efi_main \
 	    -o $@ $(UEFI_BUILD)/main.o

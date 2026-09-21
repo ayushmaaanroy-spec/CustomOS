@@ -5,8 +5,30 @@
 
 #include "efi.h"
 #include "bootinfo.h"
+#include "trampoline.h"     /* generated: the assembled mode-switch blob */
 
 #define KERNEL_LOAD_ADDR   0x00010000u
+#define TRAMPOLINE_ADDR    0x00070000u
+#define E820_COUNT_ADDR    0x00008000u
+#define E820_ENTRIES_ADDR  0x00008004u
+#define E820_MAX_ENTRIES   128
+
+/* Matches struct e820_entry in kernel/e820.h. The UEFI memory map is converted
+ * into this on the way out, so the kernel has exactly one memory-map format to
+ * understand no matter which bootloader ran. */
+struct e820_entry {
+    uint64_t base;
+    uint64_t length;
+    uint32_t type;
+    uint32_t attributes;
+} __attribute__((packed));
+
+#define E820_USABLE        1
+#define E820_RESERVED      2
+#define E820_ACPI_RECLAIM  3
+#define E820_ACPI_NVS      4
+#define E820_BAD           5
+
 static EFI_SYSTEM_TABLE  *ST;
 static EFI_BOOT_SERVICES *BS;
 
@@ -312,6 +334,40 @@ static void write_bootinfo(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
 }
 
 /*
+ * --- memory map
+ * ------------------------------------------------------------- UEFI
+ * describes memory in far more detail than E820 does, and much of what it
+ * calls distinct is, to a kernel that has just taken over, the same thing:
+ * once boot services are gone, the memory the firmware used for them is
+ * simply free.
+ */
+
+static inline uint32_t e820_type_for(uint32_t efi_type)
+{
+    switch (efi_type) {
+    case EfiConventionalMemory:
+    case EfiBootServicesCode:
+    case EfiBootServicesData:
+        return E820_USABLE;
+
+    case EfiACPIReclaimMemory:
+        return E820_ACPI_RECLAIM;
+
+    case EfiACPIMemoryNVS:
+        return E820_ACPI_NVS;
+
+    case EfiUnusableMemory:
+        return E820_BAD;
+
+    /* Deliberately reserved rather than usable: EfiLoaderData is where the
+     * kernel image itself was just placed, and handing it to the frame
+     * allocator would let the kernel allocate over its own code. */
+    default:
+        return E820_RESERVED;
+    }
+}
+
+/*
  * Append everything printed so far to \xoslog.txt on the boot device.
  * Appending rather than overwriting is deliberate: if the machine is stuck
  * in a reboot loop, each attempt leaves its own entry, and the count of
@@ -407,7 +463,26 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
 
     write_bootinfo(gop);
 
-    write_log(image_handle);
+    /* The mode-switch blob has to live somewhere low and identity-mapped,
+     * because it keeps executing across the instruction that turns paging off. */
+    for (size_t i = 0; i < sizeof(trampoline_bin); i++)
+        ((volatile uint8_t *)(uintptr_t)TRAMPOLINE_ADDR)[i] = trampoline_bin[i];
+
+    print(L"[efi ] trampoline staged at ");
+    print_hex(TRAMPOLINE_ADDR, 8);
+    print(L" (");
+    print_dec(sizeof(trampoline_bin));
+    print(L" bytes)\n");
+
+    /* Everything above is recoverable and printable. Everything below is not:
+     * once boot services are gone there is no console until the kernel makes
+     * one, and any fault in between is a silent reset. Commit the log to disk
+     * while the filesystem still exists. */
+    print(L"[efi ] writing \\xoslog.txt to the boot device...\n");
+    bool logged = write_log(image_handle);
+
+    print(logged ? L"[efi ] log written.\n"
+                 : L"[efi ] LOG WRITE FAILED (read-only device?)\n");
 
     pause_here(15);
 
