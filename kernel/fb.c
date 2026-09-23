@@ -25,6 +25,8 @@ static bool     paged;
 static uint32_t lines_since_pause;
 static bool     in_pause;
 
+static void repaint_markers(void);   /* defined below; scroll() needs it */
+
 static inline uint32_t encode(uint32_t rgb)
 {
     if (!swap_rb)
@@ -138,6 +140,49 @@ static void scroll(void)
 
     (void)line_pixels;
     cur_row = rows - 1;
+
+    repaint_markers();
+}
+
+#define FB_MAX_MARKERS 8
+
+static uint32_t marker_colour[FB_MAX_MARKERS];
+static bool     marker_set[FB_MAX_MARKERS];
+
+static void paint_marker(uint32_t index)
+{
+    const uint32_t size = 12, gap = 4;
+    uint32_t step = size + gap;
+
+    if ((index + 1) * step >= fb_w)
+        return;
+
+    uint32_t x0 = fb_w - (index + 1) * step;
+    uint32_t colour = encode(marker_colour[index]);
+
+    for (uint32_t y = 0; y < size; y++)
+        for (uint32_t x = 0; x < size; x++)
+            framebuffer[(y + gap) * fb_pitch + (x0 + x)] = colour;
+}
+
+/* Repainted after every scroll. Without this the markers slide off the top and
+ * a late crash looks exactly like an early one, which is the opposite of what
+ * a progress indicator is for. */
+static void repaint_markers(void)
+{
+    for (uint32_t i = 0; i < FB_MAX_MARKERS; i++)
+        if (marker_set[i])
+            paint_marker(i);
+}
+
+void fb_marker(uint32_t index, uint32_t rgb)
+{
+    if (!ready || index >= FB_MAX_MARKERS)
+        return;
+
+    marker_colour[index] = rgb;
+    marker_set[index] = true;
+    paint_marker(index);
 }
 
 void fb_set_paging(bool enable)

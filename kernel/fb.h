@@ -17,6 +17,17 @@ void fb_clear(void);
  * same reason: a UEFI-only machine has no serial port to capture the report. */
 void fb_set_paging(bool enable);
 
+/*
+ * Paint a small coloured square in the top-right corner. A progress marker
+ * for a machine with no serial port: if the kernel dies before it can
+ * print, the number of squares still says how far it got.
+ */
+void fb_marker(uint32_t index, uint32_t rgb);
+
+#define FB_MARK_GREEN 0x0000FF00u
+#define FB_MARK_AMBER 0x00FFC000u
+#define FB_MARK_CYAN  0x0000FFFFu
+
 uint32_t fb_width_chars(void);
 uint32_t fb_height_chars(void);
 

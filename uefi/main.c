@@ -62,6 +62,13 @@ static void outb(uint16_t port, uint8_t value)
     __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
+static uint8_t inb(uint16_t port)
+{
+    uint8_t v;
+    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
 static void serial_init(void)
 {
     outb(0x3F8 + 1, 0x00);
@@ -70,6 +77,15 @@ static void serial_init(void)
     outb(0x3F8 + 1, 0x00);
     outb(0x3F8 + 3, 0x03);
     outb(0x3F8 + 4, 0x0B);
+}
+
+static void serial_putc(char c)
+{
+    /* Bounded: on a machine with no UART every status bit reads as set, and an
+     * unbounded wait here would hang the loader before it printed anything. */
+    for (int i = 0; i < 100000 && !(inb(0x3F8 + 5) & 0x20); i++)
+        ;
+    outb(0x3F8, (uint8_t)c);
 }
 
 /*
@@ -342,7 +358,7 @@ static void write_bootinfo(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
  * simply free.
  */
 
-static inline uint32_t e820_type_for(uint32_t efi_type)
+static uint32_t e820_type_for(uint32_t efi_type)
 {
     switch (efi_type) {
     case EfiConventionalMemory:
@@ -365,6 +381,32 @@ static inline uint32_t e820_type_for(uint32_t efi_type)
     default:
         return E820_RESERVED;
     }
+}
+
+static void convert_memory_map(EFI_MEMORY_DESCRIPTOR *map, UINTN size, UINTN desc_size)
+{
+    volatile uint32_t *count = (volatile uint32_t *)(uintptr_t)E820_COUNT_ADDR;
+    struct e820_entry *out = (struct e820_entry *)(uintptr_t)E820_ENTRIES_ADDR;
+
+    uint32_t n = 0;
+
+    for (UINTN off = 0; off + desc_size <= size && n < E820_MAX_ENTRIES; off += desc_size) {
+        /* Descriptors are desc_size apart, which is not sizeof(descriptor),
+         * the spec allows the firmware to make them larger, and stepping by
+         * the struct size instead walks straight off into nonsense. */
+        EFI_MEMORY_DESCRIPTOR *d = (EFI_MEMORY_DESCRIPTOR *)((uint8_t *)map + off);
+
+        if (d->NumberOfPages == 0)
+            continue;
+
+        out[n].base       = d->PhysicalStart;
+        out[n].length     = d->NumberOfPages * 4096ULL;
+        out[n].type       = e820_type_for(d->Type);
+        out[n].attributes = 1;
+        n++;
+    }
+
+    *count = n;
 }
 
 /*
@@ -486,5 +528,54 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
 
     pause_here(15);
 
+    /*
+     * --- point of no return
+     * ------------------------------------------------- ExitBootServices
+     * invalidates every firmware service, ConOut included, so nothing below
+     * here may print. It also demands the key from a memory map fetched
+     * *after* the last allocation, any allocation in between makes the key
+     * stale and the call fails, which is why the map is fetched in a retry
+     * loop with nothing else inside it.
+     */
+    UINTN map_size = 0, map_key = 0, desc_size = 0;
+    uint32_t desc_version = 0;
+    EFI_MEMORY_DESCRIPTOR *map = NULL;
+
+    BS->GetMemoryMap(&map_size, NULL, &map_key, &desc_size, &desc_version);
+    map_size += 8 * desc_size;          /* headroom for the allocation itself */
+
+    if (EFI_ERROR(BS->AllocatePool(EfiLoaderData, map_size, (void **)&map))) {
+        print(L"[efi ] FATAL: no pool for the memory map\n");
+        halt();
+    }
+
+    print(L"[efi ] exiting boot services...\n");
+
+    EFI_STATUS status = EFI_LOAD_ERROR;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        UINTN size = map_size;
+        status = BS->GetMemoryMap(&size, map, &map_key, &desc_size, &desc_version);
+        if (EFI_ERROR(status))
+            break;
+
+        convert_memory_map(map, size, desc_size);
+
+        status = BS->ExitBootServices(image_handle, map_key);
+        if (!EFI_ERROR(status))
+            break;
+    }
+
+    if (EFI_ERROR(status)) {
+        /* Still alive, so the firmware console still works. */
+        print(L"[efi ] FATAL: ExitBootServices failed\n");
+        halt();
+    }
+
+    /* Firmware is gone. Only direct hardware access from here. */
+    serial_putc('J');
+
+    ((void (*)(void))(uintptr_t)TRAMPOLINE_ADDR)();
+
+    halt();
     return EFI_SUCCESS;
 }

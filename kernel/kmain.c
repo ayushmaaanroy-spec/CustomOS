@@ -268,6 +268,46 @@ static void report_memory(void)
             probe, paging_resolve(probe),
             paging_resolve(probe) == probe ? "identity OK" : "WRONG");
 
+    /*
+     * PSE-36 self-test. The framebuffer on real hardware sits above 4 GiB,
+     * which a 32-bit page table entry cannot express, so the console
+     * depends on a mechanism that QEMU's own framebuffer, sitting at
+     * 0x80000000, never exercises.
+     */
+    const struct e820_entry *regions = e820_entries();
+    uint64_t high_phys = 0;
+
+    for (uint32_t i = 0; i < e820_count(); i++) {
+        if (regions[i].type == E820_USABLE &&
+            regions[i].base >= 0x100000000ULL &&
+            regions[i].length >= 8 * 1024 * 1024) {
+            high_phys = regions[i].base;
+            break;
+        }
+    }
+
+    if (high_phys == 0) {
+        kprintf("[pse36] no RAM above 4 GiB here; mapping untested (pse36 %s)\n",
+                paging_pse36_supported() ? "supported" : "ABSENT");
+    } else {
+        uint32_t virt = paging_map_high(high_phys, 4 * 1024 * 1024);
+
+        if (virt == 0) {
+            kprintf("[pse36] FAILED to map 0x%08x%08x\n",
+                    (uint32_t)(high_phys >> 32), (uint32_t)high_phys);
+        } else {
+            volatile uint32_t *probe = (volatile uint32_t *)(uintptr_t)virt;
+            probe[0] = 0x5E36C0DE;
+            probe[1] = 0xA5A5A5A5;
+
+            bool ok = (probe[0] == 0x5E36C0DE) && (probe[1] == 0xA5A5A5A5);
+
+            kprintf("[pse36] phys 0x%08x%08x -> virt 0x%08x, read/write: %s\n",
+                    (uint32_t)(high_phys >> 32), (uint32_t)high_phys, virt,
+                    ok ? "OK" : "FAILED");
+        }
+    }
+
     /* Demand paging. The write below has no page behind it, so it faults; the
      * handler allocates a frame, maps it, and IRET retries the instruction.
      * From C's point of view the store simply worked. */
@@ -371,6 +411,7 @@ void kmain(void)
      * UART, and left no framebuffer behind.
      */
     bool have_fb = fb_init();
+    fb_marker(0, FB_MARK_GREEN);        /* framebuffer alive */
 
     if (!have_fb)
         vga_init();
@@ -414,8 +455,10 @@ void kmain(void)
      * serial port the pager has to hold each page, and it can only wait for
      * a keypress properly once IRQ1 and the timer are running.
      */
+    fb_marker(1, FB_MARK_GREEN);        /* console up, banner printed */
 
     setup_interrupts();
+    fb_marker(2, FB_MARK_GREEN);        /* IDT, PIC, timer, keyboard */
     kputs("\n");
 
     report_cpu_state();
@@ -429,8 +472,10 @@ void kmain(void)
     kputs("\n");
 
     report_memory();
+    fb_marker(3, FB_MARK_GREEN);        /* pmm + paging survived */
 
     exercise_printf();
+    fb_marker(4, FB_MARK_CYAN);         /* fully booted */
 
     console_loop();             /* does not return */
 }

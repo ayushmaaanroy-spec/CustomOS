@@ -270,6 +270,7 @@ EFI_CC          := x86_64-w64-mingw32-gcc
 EFI_TRAMP_ADDR  := 0x70000
 UEFI_BUILD      := $(BUILD)/uefi
 ESP             := $(UEFI_BUILD)/esp.img
+USB_IMAGE       := $(BUILD)/uefi-usb.img
 OVMF_CODE       := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS_SRC   := /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -280,7 +281,7 @@ EFI_CFLAGS := -ffreestanding -fno-stack-protector -fno-stack-check \
               -fshort-wchar -mno-red-zone -maccumulate-outgoing-args \
               -Wall -Wextra -O2 -I kernel -I $(UEFI_BUILD)
 
-.PHONY: uefi run-uefi
+.PHONY: uefi usb-uefi run-uefi
 
 uefi: $(ESP)
 
@@ -308,6 +309,23 @@ $(ESP): $(UEFI_BUILD)/BOOTX64.EFI $(BUILD)/kernel.bin
 	mcopy -i $@ $(UEFI_BUILD)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $@ $(BUILD)/kernel.bin ::/kernel.bin
 	@echo "  esp.img     : built"
+
+# A real USB image: GPT with an EFI System Partition, which is what actual
+# firmware looks for. The bare FAT volume above works in QEMU but is not what
+# a laptop will accept.
+usb-uefi: $(USB_IMAGE)
+
+$(USB_IMAGE): $(UEFI_BUILD)/BOOTX64.EFI $(BUILD)/kernel.bin
+	rm -f $@
+	dd if=/dev/zero of=$@ bs=1M count=64 status=none
+	printf 'label: gpt\nstart=2048, size=126976, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"\n' \
+	    | sfdisk --quiet $@
+	mformat -i $@@@1048576 -F ::
+	mmd -i $@@@1048576 ::/EFI
+	mmd -i $@@@1048576 ::/EFI/BOOT
+	mcopy -i $@@@1048576 $(UEFI_BUILD)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i $@@@1048576 $(BUILD)/kernel.bin ::/kernel.bin
+	@echo "  $@ : $$(wc -c < $@) bytes, GPT + EFI System Partition"
 
 run-uefi: $(ESP)
 	cp $(OVMF_VARS_SRC) $(UEFI_BUILD)/OVMF_VARS.fd
