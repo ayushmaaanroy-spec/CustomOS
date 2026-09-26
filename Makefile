@@ -327,6 +327,39 @@ $(USB_IMAGE): $(UEFI_BUILD)/BOOTX64.EFI $(BUILD)/kernel.bin
 	mcopy -i $@@@1048576 $(BUILD)/kernel.bin ::/kernel.bin
 	@echo "  $@ : $$(wc -c < $@) bytes, GPT + EFI System Partition"
 
+# A diagnostic image: GRUB as the default loader, ours alongside it.
+#
+# When firmware lists a stick, tries it, and silently boots something else, the
+# question is whether it dislikes the *stick* or the *loader*, and no amount
+# of inspecting our PE answers that. Booting a known-good loader from the same
+# stick does. If GRUB comes up, the stick and firmware are fine and the problem
+# is our binary; if it does not, the problem was never our binary.
+.PHONY: usb-uefi-grub
+usb-uefi-grub: $(UEFI_BUILD)/BOOTX64.EFI $(BUILD)/kernel.bin
+	@printf 'set timeout=20\nset default=0\n\n' > $(UEFI_BUILD)/grub.cfg
+	@printf 'menuentry "1. Chainload x86-os loader (XOSLDR.EFI)" {\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    search --no-floppy --file --set=root /EFI/BOOT/XOSLDR.EFI\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    chainloader /EFI/BOOT/XOSLDR.EFI\n}\n\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf 'menuentry "2. Diagnostic: confirm GRUB itself booted" {\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    echo "GRUB booted from this stick."\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    echo "So the firmware and the USB are fine, and the problem"\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    echo "is specifically our BOOTX64.EFI."\n' >> $(UEFI_BUILD)/grub.cfg
+	@printf '    sleep --interruptible 60\n}\n' >> $(UEFI_BUILD)/grub.cfg
+	grub-mkstandalone -O x86_64-efi -o $(UEFI_BUILD)/GRUBX64.EFI \
+	    --modules="part_gpt fat chain search echo sleep configfile normal" \
+	    "boot/grub/grub.cfg=$(UEFI_BUILD)/grub.cfg"
+	rm -f $(BUILD)/uefi-grub.img
+	dd if=/dev/zero of=$(BUILD)/uefi-grub.img bs=1M count=64 status=none
+	printf 'label: gpt\nstart=2048, size=126976, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"\n' \
+	    | sfdisk --quiet $(BUILD)/uefi-grub.img
+	mformat -i $(BUILD)/uefi-grub.img@@1048576 -F ::
+	mmd -i $(BUILD)/uefi-grub.img@@1048576 ::/EFI
+	mmd -i $(BUILD)/uefi-grub.img@@1048576 ::/EFI/BOOT
+	mcopy -i $(BUILD)/uefi-grub.img@@1048576 $(UEFI_BUILD)/GRUBX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i $(BUILD)/uefi-grub.img@@1048576 $(UEFI_BUILD)/BOOTX64.EFI ::/EFI/BOOT/XOSLDR.EFI
+	mcopy -i $(BUILD)/uefi-grub.img@@1048576 $(BUILD)/kernel.bin ::/kernel.bin
+	@echo "  $(BUILD)/uefi-grub.img : GRUB as BOOTX64.EFI, ours as XOSLDR.EFI"
+
 run-uefi: $(ESP)
 	cp $(OVMF_VARS_SRC) $(UEFI_BUILD)/OVMF_VARS.fd
 	$(QEMU_X64) \
